@@ -1,0 +1,2 @@
+{"version":"1.0.0","algorithm":"AES256-GCM-HKDF-1MB","format":"base64","kdf":{"algorithm":"argon2id","salt":"8zw7hChLk+ydmSMkKJPiuw==","time":3,"memory":1048576,"threads":4,"keylen":32}}
+KO6tidQQmkT3PGnUGi3qtiyFTRhAT33NH5mxAWyD7Tr/GOOqw2uXcJeurNlxpP91KIMy5LoSH5bDk2OSZA==

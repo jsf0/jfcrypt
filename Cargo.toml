@@ -1,0 +1,40 @@
+[package]
+name = "jfcrypt"
+version = "1.0.0"
+edition = "2021"
+description = "Streaming authenticated encryption for large files (Rust port)"
+license = "BSD-2-Clause"
+
+[lib]
+name = "jfcrypt"
+path = "src/lib.rs"
+
+[[bin]]
+name = "jfcrypt"
+path = "src/bin/jfcrypt.rs"
+
+[dependencies]
+aes-gcm = { version = "0.10", features = ["zeroize"] }
+hkdf = "0.12"
+sha2 = "0.10"
+rust-argon2 = "2"
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+ml-kem = { version = "0.2", features = ["deterministic", "zeroize"] }
+rand = "0.8"
+base64 = "0.22"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha3 = "0.10"
+zeroize = { version = "1", features = ["zeroize_derive"] }
+rpassword = "7"
+libc = "0.2"
+thiserror = "1"
+sysinfo = "0.31"
+
+[dev-dependencies]
+tempfile = "3"
+hex = "0.4"
+
+[profile.release]
+lto = true
+opt-level = 3

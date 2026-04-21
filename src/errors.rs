@@ -1,0 +1,84 @@
+//! Error types for jfcrypt.
+
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum Error {
+    #[error("jfcrypt: invalid header{}", fmt_msg(.0))]
+    InvalidHeader(String),
+    #[error("jfcrypt: unsupported algorithm{}", fmt_msg(.0))]
+    UnsupportedAlgo(String),
+    #[error("jfcrypt: unsupported KDF{}", fmt_msg(.0))]
+    UnsupportedKdf(String),
+    #[error("jfcrypt: unsupported format{}", fmt_msg(.0))]
+    UnsupportedFmt(String),
+    #[error("jfcrypt: invalid key{}", fmt_msg(.0))]
+    InvalidKey(String),
+    #[error("jfcrypt: key must be exactly 32 bytes")]
+    KeyLength,
+    #[error("jfcrypt: passphrase cannot be empty")]
+    EmptyPassphrase,
+    #[error("jfcrypt: decryption failed{}", fmt_msg(.0))]
+    DecryptFailed(String),
+    #[error("jfcrypt: invalid salt encoding{}", fmt_msg(.0))]
+    InvalidSalt(String),
+    #[error("jfcrypt: invalid public key{}", fmt_msg(.0))]
+    InvalidPublicKey(String),
+    #[error("jfcrypt: invalid private key{}", fmt_msg(.0))]
+    InvalidPrivateKey(String),
+    #[error("jfcrypt: key encapsulation failed{}", fmt_msg(.0))]
+    KemFailed(String),
+    /// Cryptographic operation failed (e.g. Argon2 hashing). For genuinely
+    /// fallible crypto errors that don't fit another variant.
+    #[error("jfcrypt: crypto error{}", fmt_msg(.0))]
+    Crypto(String),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+fn fmt_msg(s: &str) -> String {
+    if s.is_empty() {
+        String::new()
+    } else {
+        format!(": {}", s)
+    }
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// Helpers to build errors with context, mirroring Go's `fmt.Errorf("%w: ...")`.
+impl Error {
+    pub fn invalid_header<S: Into<String>>(msg: S) -> Self {
+        Error::InvalidHeader(msg.into())
+    }
+    pub fn unsupported_algo<S: Into<String>>(msg: S) -> Self {
+        Error::UnsupportedAlgo(msg.into())
+    }
+    pub fn unsupported_kdf<S: Into<String>>(msg: S) -> Self {
+        Error::UnsupportedKdf(msg.into())
+    }
+    pub fn unsupported_fmt<S: Into<String>>(msg: S) -> Self {
+        Error::UnsupportedFmt(msg.into())
+    }
+    pub fn invalid_key<S: Into<String>>(msg: S) -> Self {
+        Error::InvalidKey(msg.into())
+    }
+    pub fn decrypt_failed<S: Into<String>>(msg: S) -> Self {
+        Error::DecryptFailed(msg.into())
+    }
+    pub fn invalid_salt<S: Into<String>>(msg: S) -> Self {
+        Error::InvalidSalt(msg.into())
+    }
+    pub fn invalid_public_key<S: Into<String>>(msg: S) -> Self {
+        Error::InvalidPublicKey(msg.into())
+    }
+    pub fn invalid_private_key<S: Into<String>>(msg: S) -> Self {
+        Error::InvalidPrivateKey(msg.into())
+    }
+    pub fn kem_failed<S: Into<String>>(msg: S) -> Self {
+        Error::KemFailed(msg.into())
+    }
+    pub fn crypto<S: Into<String>>(msg: S) -> Self {
+        Error::Crypto(msg.into())
+    }
+}

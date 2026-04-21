@@ -1,0 +1,288 @@
+# jfcrypt
+
+Streaming authenticated encryption for large files.
+
+jfcrypt encrypts data using AES-256-GCM-HKDF in 1 MiB segments (Tink Streaming AEAD wire format), supporting three key modes:
+
+- **Passphrase** -- derives a 256-bit key via Argon2id (1 GiB / t=3 / p=4 defaults)
+- **Raw key / keyfile** -- uses a 32-byte key directly
+- **X-Wing hybrid post-quantum** -- X25519 + ML-KEM-768 key encapsulation (draft-connolly-cfrg-xwing-kem-10)
+
+Memory usage is constant regardless of input size.
+
+## Features
+
+- AES-256-GCM-HKDF streaming AEAD with 1 MiB segments
+- Argon2id passphrase key derivation with tunable memory/time/parallelism
+- X-Wing hybrid post-quantum KEM (X25519 + ML-KEM-768, FIPS 203)
+- Binary or base64 output format
+- Auto-detected Argon2 memory with `--memory=auto`
+- Shell completions (bash/zsh/fish) and man page generation
+- Passphrase input via interactive prompt, environment variable, or file descriptor
+- Core dump prevention at startup
+
+## Installation
+
+### From source
+
+```bash
+cargo build --release
+```
+
+### Install system-wide
+
+```bash
+make install                           # installs to /usr/local
+make install PREFIX=/usr               # installs to /usr
+make install DESTDIR=/tmp/pkg PREFIX=/usr  # staged install for packaging
+```
+
+This installs the binary, man page, shell completions, LICENSE, and README.
+
+### Uninstall
+
+```bash
+make uninstall
+```
+
+## CLI Usage
+
+```
+jfcrypt <command> [options] [file]
+```
+
+### Commands
+
+| Command | Description |
+|---------|-------------|
+| `-e` / `--encrypt` | Encrypt a file or stdin |
+| `-d` / `--decrypt` | Decrypt a file or stdin |
+| `--info` | Show encryption metadata from a file header |
+| `--keygen [name]` | Generate an X-Wing hybrid post-quantum keypair |
+| `--completions SHELL` | Print shell completions (bash, zsh, fish) |
+| `--man` | Print man page (troff) |
+| `-h` / `--help` | Show help |
+| `-v` / `--version` | Show version |
+
+### Options
+
+| Flag | Effect | Default |
+|------|--------|---------|
+| `-b` / `--base64` / `--armor` / `-a` | Base64-encode the ciphertext (~33% larger, text-safe) | binary |
+| `-m=SIZE` / `--memory=SIZE` | Argon2 memory cost (`64M`, `256M`, `1G`, `auto`) | `1G` |
+| `-i=N` / `--iterations=N` | Argon2 iteration count | `3` |
+| `-k=PATH` / `--keyfile=PATH` | Use a 32-byte keyfile instead of a passphrase | -- |
+| `--pubkey=PATH` | Encrypt with an X-Wing public key | -- |
+| `--privkey=PATH` | Decrypt with an X-Wing private key | -- |
+| `-o=PATH` / `--output=PATH` | Explicit output file | -- |
+| `--passphrase-fd=N` / `--pass-fd=N` | Read passphrase from file descriptor N | -- |
+| `--no-passphrase` | Skip passphrase encryption of private key (keygen only) | -- |
+
+When a file argument is given, output is auto-named: encrypt adds `.jfc`, decrypt strips it. Without a file, reads stdin and writes stdout for piping.
+
+### Passphrase input
+
+Passphrases are read in this order of priority:
+
+1. `--passphrase-fd=N` -- read from file descriptor N (best for scripts)
+2. `JFCRYPT_PASSPHRASE` environment variable
+3. Interactive terminal prompt (with echo disabled)
+
+For scripted use, prefer `--pass-fd` over the environment variable -- it avoids leaking the passphrase to shell history or `/proc/PID/environ`.
+
+### Examples
+
+```bash
+# Encrypt a file (output: backup.tar.jfc)
+jfcrypt -e backup.tar
+
+# Decrypt a file (output: backup.tar)
+jfcrypt -d backup.tar.jfc
+
+# Pipe mode (stdin/stdout)
+tar cf - /data | jfcrypt -e > backup.jfc
+
+# Passphrase from a pipe (avoids shell history)
+pass show backup-key | jfcrypt -e --pass-fd=0 backup.tar
+
+# Passphrase from a password manager via fd
+exec 3< <(pass show backup-key)
+jfcrypt -e --pass-fd=3 backup.tar
+exec 3<&-
+
+# Auto-tune Argon2 memory to available RAM
+jfcrypt -e --memory=auto backup.tar
+
+# Base64 output (text-safe)
+jfcrypt -e --armor backup.tar
+
+# Generate a hybrid post-quantum keypair
+jfcrypt --keygen
+
+# Generate a named keypair with unencrypted private key
+jfcrypt --keygen backup --no-passphrase
+
+# Encrypt with public key (no passphrase needed)
+jfcrypt -e --pubkey=backup.pub backup.tar
+
+# Decrypt with private key
+jfcrypt -d --privkey=backup.key backup.tar.jfc
+
+# Inspect a file's encryption metadata
+jfcrypt --info backup.tar.jfc
+
+# Pipeline: encrypt and upload to S3
+tar cf - . | jfcrypt -e --pubkey=backup.pub | aws s3 cp - s3://bucket/backup.jfc
+
+# Install shell completions
+jfcrypt --completions bash > /etc/bash_completion.d/jfcrypt
+jfcrypt --completions zsh > /usr/local/share/zsh/site-functions/_jfcrypt
+
+# View the man page
+jfcrypt --man | man -l -
+```
+
+## Key Management
+
+### Keypair generation
+
+`jfcrypt --keygen` generates an X-Wing hybrid post-quantum keypair:
+
+- **Public key** (`.pub`): 1216 bytes -- ML-KEM-768 encapsulation key + X25519 public key
+- **Private key** (`.key`): 32-byte seed, passphrase-encrypted by default
+
+The private key seed deterministically derives the full key material via SHAKE-256 expansion per the X-Wing specification.
+
+### Fingerprints
+
+Keygen and encrypt operations display a 128-bit SHA-256 fingerprint of the public key:
+
+```
+Fingerprint: 35:70:c6:e0:ba:b2:23:dd:20:6c:0c:87:ff:91:8d:22
+```
+
+Always verify the fingerprint out-of-band before encrypting to a public key. Public key files are bare key material with no signature or authentication -- an attacker with filesystem access can substitute their own key.
+
+## Header Format
+
+The first line of a `.jfc` file is a single-line JSON header:
+
+**Passphrase (Argon2id):**
+```json
+{"version":"1.0.0","algorithm":"AES256-GCM-HKDF-1MB","format":"binary","kdf":{"algorithm":"argon2id","salt":"...","time":3,"memory":1048576,"threads":4,"keylen":32}}
+```
+
+**X-Wing hybrid KEM:**
+```json
+{"version":"1.0.0","algorithm":"AES256-GCM-HKDF-1MB","format":"binary","kdf":{"algorithm":"x-wing","kem_ciphertext":"..."}}
+```
+
+**Raw key / keyfile:**
+```json
+{"version":"1.0.0","algorithm":"AES256-GCM-HKDF-1MB","format":"binary","kdf":{"algorithm":"none"}}
+```
+
+## Library API
+
+```rust
+use jfcrypt::{encrypt, decrypt, KeySource};
+use std::io::Cursor;
+
+// Passphrase
+let mut ks = KeySource::from_passphrase(b"strong-passphrase");
+let mut ct = Vec::new();
+encrypt(&mut ct, Cursor::new(b"hello"), &mut ks, None)?;
+
+let mut ks2 = KeySource::from_passphrase(b"strong-passphrase");
+let mut pt = Vec::new();
+decrypt(&mut pt, Cursor::new(&ct), &mut ks2)?;
+assert_eq!(pt, b"hello");
+# Ok::<_, jfcrypt::Error>(())
+```
+
+### Key sources
+
+```rust
+// Passphrase (Argon2id)
+let ks = KeySource::from_passphrase(b"...");
+
+// Raw 32-byte key
+let ks = KeySource::from_raw_bytes([0u8; 32]);
+
+// Keyfile (32 raw bytes or 44-char base64)
+let ks = KeySource::from_keyfile("/path/to/key")?;
+
+// X-Wing public key (encrypt only)
+let ks = KeySource::from_xwing_public_key(&pub_bytes)?;
+
+// X-Wing private key (decrypt only)
+let ks = KeySource::from_xwing_private_key(&seed)?;
+```
+
+### Streaming
+
+```rust
+use jfcrypt::{EncryptingWriter, DecryptingReader};
+
+// Encrypt
+let mut w = EncryptingWriter::new(&mut dst, &mut ks, None)?;
+w.write_all(plaintext)?;
+w.finish()?;
+
+// Decrypt
+let mut r = DecryptingReader::new(src, &mut ks)?;
+println!("Algorithm: {}", r.header.kdf.algorithm);
+r.read_to_end(&mut plaintext)?;
+```
+
+### Key generation
+
+```rust
+use jfcrypt::generate_key_pair;
+
+let (seed, pub_key) = generate_key_pair()?;
+// seed: [u8; 32] -- X-Wing private key (keep secret, zeroize when done)
+// pub_key: Vec<u8> -- 1216-byte X-Wing public key (distribute freely)
+```
+
+## Security
+
+### Cryptographic primitives
+
+| Component | Primitive | Source |
+|-----------|-----------|--------|
+| Symmetric encryption | AES-256-GCM (1 MiB segments) | `aes-gcm` crate (RustCrypto) |
+| Key derivation (stream) | HKDF-SHA256 | `hkdf` crate (RustCrypto) |
+| Passphrase KDF | Argon2id | `rust-argon2` crate |
+| Post-quantum KEM | X-Wing (X25519 + ML-KEM-768) | `x25519-dalek` + `ml-kem` + `sha3` |
+| Seed expansion | SHAKE-256 | `sha3` crate (RustCrypto) |
+| KEM combiner | SHA3-256 | `sha3` crate (RustCrypto) |
+
+### Security properties
+
+- Each segment is independently authenticated (GCM tag)
+- Per-file random HKDF salt prevents nonce reuse across files
+- Anti-truncation marker (final segment with last-flag) prevents silent truncation
+- X-Wing provides post-quantum security if either X25519 or ML-KEM-768 remains unbroken
+- ML-KEM implicit rejection prevents decapsulation oracles
+- Key material is zeroized on drop (AES round keys, KEM secrets, passphrases, derived keys)
+- Core dumps are disabled at startup via `setrlimit(RLIMIT_CORE, 0)`
+
+### Operational security notes
+
+- Always verify the public key fingerprint before encrypting
+- Public key files are not signed -- an attacker with filesystem access can substitute their own
+- Use `--pass-fd=N` instead of `JFCRYPT_PASSPHRASE` to avoid passphrase leakage to shell history
+- Consider disabling swap or using encrypted swap when handling sensitive data
+- File size is not hidden -- ciphertext length reveals plaintext length to within 16 bytes
+- The Argon2 working memory (~1 GiB) is not zeroized after use (upstream `rust-argon2` limitation)
+
+### Known limitations
+
+- AES-256-GCM is not key-committing (a theoretical concern in raw-key mode with adversarial ciphertexts)
+- No key rotation or revocation mechanism -- generate new keys and re-encrypt if a key is compromised
+- The `rust-argon2` crate does not zeroize its internal scratch memory; pending upstream fix or migration to RustCrypto `argon2` when its `parallel` feature reaches stable
+
+## License
+
+BSD 2-Clause. See [LICENSE](LICENSE).

@@ -1,0 +1,1015 @@
+//! jfcrypt command-line interface.
+//!
+//! Matches the Go CLI's flags and subcommands; see `printUsage` in
+//! `cmd/jfcrypt/main.go`. Uses manual argv parsing (rather than clap's
+//! derive) so the unusual `--encrypt`/`-e` + `-m=SIZE` style is preserved
+//! exactly.
+
+use std::fs;
+use std::io::{self, BufReader, Cursor, Read, Write};
+use std::path::Path;
+use std::process::ExitCode;
+
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine;
+use sha2::{Digest, Sha256};
+use zeroize::Zeroize;
+
+use jfcrypt::{
+    decrypt, encrypt, generate_key_pair, parse_header, EncryptingWriter, Format, KeySource,
+    Options, DEFAULT_ARGON2_MEMORY, DEFAULT_ARGON2_THREADS, DEFAULT_ARGON2_TIME, VERSION,
+    XWING_PRIVATE_KEY_LEN,
+};
+
+const SEALED_EXT: &str = ".jfc";
+const PASSPHRASE_ENV_VAR: &str = "JFCRYPT_PASSPHRASE";
+
+fn main() -> ExitCode {
+    // Prevent core dumps that could leak passphrase/key material.
+    #[cfg(unix)]
+    {
+        use libc::{rlimit, setrlimit, RLIMIT_CORE};
+        let zero = rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        unsafe {
+            setrlimit(RLIMIT_CORE, &zero);
+        }
+    }
+
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("Error: {}", e);
+            ExitCode::from(1)
+        }
+    }
+}
+
+#[derive(Default)]
+struct CliOpts {
+    use_base64: bool,
+    memory: Option<u32>,
+    iterations: Option<u32>,
+    keyfile: Option<String>,
+    pubkey_file: Option<String>,
+    privkey_file: Option<String>,
+    no_passphrase: bool,
+    passphrase_fd: Option<i32>,
+    output_file: Option<String>,
+    positional: Vec<String>,
+}
+
+fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let argv: Vec<String> = std::env::args().collect();
+    if argv.len() < 2 {
+        print_usage();
+        return Err("no command specified".into());
+    }
+
+    let command = argv[1].clone();
+
+    // Hidden subcommands handled before normal parsing.
+    if command == "--completions" {
+        let shell = argv.get(2).map(|s| s.as_str()).unwrap_or("");
+        let script = match shell {
+            "bash" => BASH_COMPLETION,
+            "zsh" => ZSH_COMPLETION,
+            "fish" => FISH_COMPLETION,
+            "" => return Err("--completions requires a shell argument (bash, zsh, fish)".into()),
+            other => return Err(format!("unsupported shell: {}", other).into()),
+        };
+        io::stdout().write_all(script.as_bytes())?;
+        return Ok(());
+    }
+    if command == "--man" {
+        io::stdout().write_all(MAN_PAGE.as_bytes())?;
+        return Ok(());
+    }
+
+    let mut co = CliOpts::default();
+
+    for arg in argv.iter().skip(2) {
+        if arg == "--base64" || arg == "-b" || arg == "--armor" || arg == "-a" {
+            co.use_base64 = true;
+        } else if let Some(v) = arg.strip_prefix("--memory=") {
+            co.memory = Some(parse_memory(v)?);
+        } else if let Some(v) = arg.strip_prefix("-m=") {
+            co.memory = Some(parse_memory(v)?);
+        } else if let Some(v) = arg.strip_prefix("--iterations=") {
+            let n: u32 = v
+                .parse()
+                .map_err(|e| format!("invalid iterations value: {}", e))?;
+            if n < 1 {
+                return Err("iterations must be at least 1".into());
+            }
+            co.iterations = Some(n);
+        } else if let Some(v) = arg.strip_prefix("-i=") {
+            let n: u32 = v
+                .parse()
+                .map_err(|e| format!("invalid iterations value: {}", e))?;
+            if n < 1 {
+                return Err("iterations must be at least 1".into());
+            }
+            co.iterations = Some(n);
+        } else if let Some(v) = arg.strip_prefix("--keyfile=") {
+            co.keyfile = Some(v.to_string());
+        } else if let Some(v) = arg.strip_prefix("-k=") {
+            co.keyfile = Some(v.to_string());
+        } else if let Some(v) = arg.strip_prefix("--pubkey=") {
+            co.pubkey_file = Some(v.to_string());
+        } else if let Some(v) = arg.strip_prefix("--privkey=") {
+            co.privkey_file = Some(v.to_string());
+        } else if let Some(v) = arg.strip_prefix("--output=") {
+            co.output_file = Some(v.to_string());
+        } else if let Some(v) = arg.strip_prefix("-o=") {
+            co.output_file = Some(v.to_string());
+        } else if arg == "--no-passphrase" {
+            co.no_passphrase = true;
+        } else if let Some(v) = arg.strip_prefix("--passphrase-fd=") {
+            let fd: i32 = v
+                .parse()
+                .map_err(|e| format!("invalid file descriptor: {}", e))?;
+            co.passphrase_fd = Some(fd);
+        } else if let Some(v) = arg.strip_prefix("--pass-fd=") {
+            let fd: i32 = v
+                .parse()
+                .map_err(|e| format!("invalid file descriptor: {}", e))?;
+            co.passphrase_fd = Some(fd);
+        } else if !arg.starts_with('-') {
+            co.positional.push(arg.clone());
+        } else {
+            return Err(format!("unknown option: {}", arg).into());
+        }
+    }
+
+    let format = if co.use_base64 {
+        Format::Base64
+    } else {
+        Format::Binary
+    };
+    let opts = Options {
+        format,
+        argon2_memory: co.memory.unwrap_or(DEFAULT_ARGON2_MEMORY),
+        argon2_time: co.iterations.unwrap_or(DEFAULT_ARGON2_TIME),
+        argon2_threads: DEFAULT_ARGON2_THREADS,
+    };
+
+    let key_flag_count = [&co.keyfile, &co.pubkey_file, &co.privkey_file]
+        .iter()
+        .filter(|x| x.is_some())
+        .count();
+    if key_flag_count > 1 {
+        return Err("--keyfile, --pubkey, and --privkey are mutually exclusive".into());
+    }
+
+    match command.as_str() {
+        "--encrypt" | "-e" => {
+            if co.privkey_file.is_some() {
+                return Err("--privkey cannot be used with --encrypt, use --pubkey".into());
+            }
+            let input_file = co.positional.first().cloned();
+            let (src, dst) = open_io(input_file.as_deref(), co.output_file.as_deref(), true)?;
+            do_encrypt(src, dst, &co, &opts)?;
+        }
+        "--decrypt" | "-d" => {
+            if co.pubkey_file.is_some() {
+                return Err("--pubkey cannot be used with --decrypt, use --privkey".into());
+            }
+            let input_file = co.positional.first().cloned();
+            let (src, dst) = open_io(input_file.as_deref(), co.output_file.as_deref(), false)?;
+            do_decrypt(src, dst, &co)?;
+        }
+        "--info" => {
+            let input_file = co.positional.first().cloned();
+            run_info(input_file.as_deref())?;
+        }
+        "--keygen" => {
+            let key_name = co
+                .positional
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "jfcrypt".to_string());
+            run_keygen(&key_name, &opts, co.no_passphrase, co.passphrase_fd)?;
+        }
+        "--help" | "-h" => {
+            print_usage();
+        }
+        "--version" | "-v" => {
+            eprintln!("jfcrypt version {}", VERSION);
+        }
+        other => {
+            print_usage();
+            return Err(format!("unknown command: {}", other).into());
+        }
+    }
+    Ok(())
+}
+
+enum In {
+    Stdin,
+    File(std::fs::File),
+}
+impl Read for In {
+    fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+        match self {
+            In::Stdin => io::stdin().read(b),
+            In::File(f) => f.read(b),
+        }
+    }
+}
+
+enum Out {
+    Stdout,
+    File(std::fs::File),
+}
+impl Write for Out {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        match self {
+            Out::Stdout => io::stdout().write(b),
+            Out::File(f) => f.write(b),
+        }
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Out::Stdout => io::stdout().flush(),
+            Out::File(f) => f.flush(),
+        }
+    }
+}
+
+fn open_io(
+    input_file: Option<&str>,
+    output_file: Option<&str>,
+    encrypting: bool,
+) -> Result<(In, Out), Box<dyn std::error::Error>> {
+    if input_file.is_none() {
+        if let Some(path) = output_file {
+            let f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+                .map_err(|e| format!("failed to create output file: {}", e))?;
+            return Ok((In::Stdin, Out::File(f)));
+        }
+        return Ok((In::Stdin, Out::Stdout));
+    }
+    let input_file = input_file.unwrap();
+    let src =
+        std::fs::File::open(input_file).map_err(|e| format!("failed to open input file: {}", e))?;
+    let out_path: String = if let Some(o) = output_file {
+        o.to_string()
+    } else if encrypting {
+        format!("{}{}", input_file, SEALED_EXT)
+    } else if let Some(stripped) = input_file.strip_suffix(SEALED_EXT) {
+        stripped.to_string()
+    } else {
+        return Err(format!(
+            "cannot determine output name for \"{}\" (no {} extension), use -o=PATH",
+            input_file, SEALED_EXT
+        )
+        .into());
+    };
+    let dst = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&out_path)
+        .map_err(|e| format!("failed to create output file: {}", e))?;
+    Ok((In::File(src), Out::File(dst)))
+}
+
+/// Accept only 32-byte X-Wing private key seeds.
+fn keysource_from_priv_bytes(bytes: &[u8]) -> Result<KeySource, Box<dyn std::error::Error>> {
+    if bytes.len() != XWING_PRIVATE_KEY_LEN {
+        return Err(format!(
+            "private key has unexpected length {} (expected {} for X-Wing)",
+            bytes.len(),
+            XWING_PRIVATE_KEY_LEN,
+        )
+        .into());
+    }
+    let sk: [u8; 32] = bytes.try_into().unwrap();
+    Ok(KeySource::from_xwing_private_key(&sk)?)
+}
+
+fn do_encrypt<R: Read, W: Write>(
+    mut src: R,
+    mut dst: W,
+    co: &CliOpts,
+    opts: &Options,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(path) = &co.pubkey_file {
+        let data = fs::read(path).map_err(|e| format!("failed to read public key: {}", e))?;
+        let s = std::str::from_utf8(trim_ascii(&data))
+            .map_err(|e| format!("failed to decode public key: {}", e))?;
+        let decoded = B64
+            .decode(s.trim())
+            .map_err(|e| format!("failed to decode public key: {}", e))?;
+        // X-Wing is the default for new encryptions; both old hybrid and
+        // X-Wing use 1216-byte public keys but with different byte order.
+        let mut ks = KeySource::from_xwing_public_key(&decoded)?;
+        encrypt(&mut dst, &mut src, &mut ks, Some(opts))?;
+        eprintln!(
+            "Encrypted to public key with fingerprint: {}",
+            short_fingerprint(&decoded)
+        );
+        eprintln!("Verify this fingerprint matches the intended recipient.");
+        return Ok(());
+    }
+    if let Some(path) = &co.keyfile {
+        let mut ks = KeySource::from_keyfile(path)?;
+        encrypt(&mut dst, &mut src, &mut ks, Some(opts))?;
+        return Ok(());
+    }
+    let mut pass = get_passphrase_with_confirm(
+        "Enter passphrase: ",
+        "Confirm passphrase: ",
+        co.passphrase_fd,
+    )?;
+    let mut ks = KeySource::from_passphrase(&pass);
+    pass.zeroize();
+    encrypt(&mut dst, &mut src, &mut ks, Some(opts))?;
+    Ok(())
+}
+
+fn do_decrypt<R: Read, W: Write>(
+    src: R,
+    mut dst: W,
+    co: &CliOpts,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(path) = &co.privkey_file {
+        let mut data = fs::read(path).map_err(|e| format!("failed to read private key: {}", e))?;
+        // Encrypted private key file starts with '{' (JSON header).
+        let is_encrypted = {
+            let trimmed = trim_ascii(&data);
+            !trimmed.is_empty() && trimmed[0] == b'{'
+        };
+        if is_encrypted {
+            let mut pass = get_passphrase("Enter passphrase for private key: ", co.passphrase_fd)?;
+            let mut ks = KeySource::from_passphrase(&pass);
+            pass.zeroize();
+
+            let mut dec = Vec::new();
+            decrypt(&mut dec, Cursor::new(&data), &mut ks)
+                .map_err(|e| format!("failed to decrypt private key: {}", e))?;
+            data.zeroize();
+
+            let mut pk = keysource_from_priv_bytes(&dec)?;
+            dec.zeroize();
+            decrypt(&mut dst, src, &mut pk)?;
+            return Ok(());
+        }
+        let mut decoded = {
+            let trimmed = trim_ascii(&data);
+            let s = std::str::from_utf8(trimmed)
+                .map_err(|e| format!("failed to decode private key: {}", e))?;
+            B64.decode(s.trim())
+                .map_err(|e| format!("failed to decode private key: {}", e))?
+        };
+        data.zeroize();
+        let mut pk = keysource_from_priv_bytes(&decoded)?;
+        decoded.zeroize();
+        decrypt(&mut dst, src, &mut pk)?;
+        return Ok(());
+    }
+    if let Some(path) = &co.keyfile {
+        let mut ks = KeySource::from_keyfile(path)?;
+        decrypt(&mut dst, src, &mut ks)?;
+        return Ok(());
+    }
+    let mut pass = get_passphrase("Enter passphrase: ", co.passphrase_fd)?;
+    let mut ks = KeySource::from_passphrase(&pass);
+    pass.zeroize();
+    decrypt(&mut dst, src, &mut ks)?;
+    Ok(())
+}
+
+fn run_info(input_file: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
+    let data: Box<dyn Read> = match input_file {
+        None => Box::new(io::stdin()),
+        Some(p) => {
+            Box::new(std::fs::File::open(p).map_err(|e| format!("failed to open file: {}", e))?)
+        }
+    };
+    let mut br = BufReader::with_capacity(1024 * 1024, data);
+    let header = parse_header(&mut br).map_err(|e| format!("failed to read header: {}", e))?;
+    // Pretty-print with 2-space indent, matching Go's json.MarshalIndent.
+    let pretty = serde_json::to_string_pretty(&header)
+        .map_err(|e| format!("failed to format header: {}", e))?;
+    println!("{}", pretty);
+    match header.kdf.algorithm.as_str() {
+        "x-wing" => {
+            if let Ok(ct) = B64.decode(header.kdf.kem_ciphertext.as_bytes()) {
+                println!("KEM ciphertext fingerprint: {}", short_fingerprint(&ct));
+            }
+        }
+        "argon2id" => {
+            if let Ok(salt) = B64.decode(header.kdf.salt.as_bytes()) {
+                println!("Salt fingerprint: {}", short_fingerprint(&salt));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn run_keygen(
+    key_name: &str,
+    opts: &Options,
+    no_passphrase: bool,
+    passphrase_fd: Option<i32>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (mut sk, pub_bytes) = generate_key_pair()?;
+    let pub_path = format!("{}.pub", key_name);
+    let priv_path = format!("{}.key", key_name);
+
+    for p in [&pub_path, &priv_path] {
+        if Path::new(p).exists() {
+            sk.zeroize();
+            return Err(format!(
+                "{} already exists, remove it first to generate a new keypair",
+                p
+            )
+            .into());
+        }
+    }
+
+    let pub_b64 = format!("{}\n", B64.encode(&pub_bytes));
+    {
+        let mut pf = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&pub_path)
+            .map_err(|e| format!("failed to write public key: {}", e))?;
+        pf.write_all(pub_b64.as_bytes())
+            .map_err(|e| format!("failed to write public key: {}", e))?;
+    }
+    // 0600 on the private key.
+    write_file_mode(&priv_path, 0o600, |f| {
+        if no_passphrase {
+            let mut line = format!("{}\n", B64.encode(sk)).into_bytes();
+            f.write_all(&line)?;
+            line.zeroize();
+        } else {
+            let mut pass = get_passphrase_with_confirm(
+                "Enter passphrase for private key: ",
+                "Confirm passphrase: ",
+                passphrase_fd,
+            )
+            .map_err(|e| io::Error::other(e.to_string()))?;
+            let mut ks = KeySource::from_passphrase(&pass);
+            pass.zeroize();
+
+            let enc_opts = Options {
+                format: Format::Base64,
+                argon2_memory: opts.argon2_memory,
+                argon2_time: opts.argon2_time,
+                argon2_threads: opts.argon2_threads,
+            };
+            let mut sealed = Vec::new();
+            {
+                let mut w = EncryptingWriter::new(&mut sealed, &mut ks, Some(&enc_opts))
+                    .map_err(|e| io::Error::other(e.to_string()))?;
+                w.write_all(&sk)?;
+                w.finish().map_err(|e| io::Error::other(e.to_string()))?;
+            }
+            f.write_all(&sealed)?;
+        }
+        Ok(())
+    })
+    .map_err(|e| format!("failed to write private key: {}", e))?;
+    sk.zeroize();
+    eprintln!("Public key:  {}", pub_path);
+    if no_passphrase {
+        eprintln!("Private key: {} (unencrypted)", priv_path);
+    } else {
+        eprintln!("Private key: {} (passphrase-encrypted)", priv_path);
+    }
+    eprintln!("Fingerprint: {}", short_fingerprint(&pub_bytes));
+    Ok(())
+}
+
+#[cfg(unix)]
+fn write_file_mode<F: FnOnce(&mut std::fs::File) -> io::Result<()>>(
+    path: &str,
+    mode: u32,
+    f: F,
+) -> io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .open(path)?;
+    f(&mut file)
+}
+
+#[cfg(not(unix))]
+fn write_file_mode<F: FnOnce(&mut std::fs::File) -> io::Result<()>>(
+    path: &str,
+    _mode: u32,
+    f: F,
+) -> io::Result<()> {
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    f(&mut file)
+}
+
+fn parse_memory(s: &str) -> Result<u32, String> {
+    let s = s.trim().to_ascii_uppercase();
+    if s == "AUTO" {
+        let target_kib = auto_argon2_memory_kib();
+        eprintln!("Using Argon2 memory: {} MiB (auto)", target_kib / 1024);
+        return Ok(target_kib);
+    }
+    let (num_part, multiplier): (&str, u64) = if let Some(n) = s.strip_suffix("GB") {
+        (n, 1024 * 1024)
+    } else if let Some(n) = s.strip_suffix('G') {
+        (n, 1024 * 1024)
+    } else if let Some(n) = s.strip_suffix("MB") {
+        (n, 1024)
+    } else if let Some(n) = s.strip_suffix('M') {
+        (n, 1024)
+    } else if let Some(n) = s.strip_suffix("KB") {
+        (n, 1)
+    } else if let Some(n) = s.strip_suffix('K') {
+        (n, 1)
+    } else {
+        (s.as_str(), 1024)
+    };
+    let v: u64 = num_part.parse().map_err(|e| format!("{}", e))?;
+    let result = v.saturating_mul(multiplier);
+    if result > u32::MAX as u64 {
+        return Err("memory value too large".into());
+    }
+    if result < 1024 {
+        return Err("memory must be at least 1MB".into());
+    }
+    Ok(result as u32)
+}
+
+fn read_passphrase_from_fd(fd: i32) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    use std::io::BufRead;
+    use std::os::fd::FromRawFd;
+    let file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let mut reader = io::BufReader::new(file);
+    let mut line = String::new();
+    reader
+        .read_line(&mut line)
+        .map_err(|e| format!("failed to read passphrase from fd {}: {}", fd, e))?;
+    let pass = line
+        .trim_end_matches('\n')
+        .trim_end_matches('\r')
+        .as_bytes()
+        .to_vec();
+    Ok(pass)
+}
+
+fn get_passphrase(
+    prompt: &str,
+    passphrase_fd: Option<i32>,
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    if let Some(fd) = passphrase_fd {
+        return read_passphrase_from_fd(fd);
+    }
+    if let Ok(env_val) = std::env::var(PASSPHRASE_ENV_VAR) {
+        // Remove from environment so it's not visible in /proc/self/environ
+        // for the rest of the process lifetime.
+        std::env::remove_var(PASSPHRASE_ENV_VAR);
+        if !env_val.is_empty() {
+            return Ok(env_val.into_bytes());
+        }
+    }
+    let p = rpassword::prompt_password(prompt).map_err(|e| format!("{}", e))?;
+    Ok(p.into_bytes())
+}
+
+fn get_passphrase_with_confirm(
+    prompt: &str,
+    confirm_prompt: &str,
+    passphrase_fd: Option<i32>,
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    if let Some(fd) = passphrase_fd {
+        return read_passphrase_from_fd(fd);
+    }
+    if let Ok(env_val) = std::env::var(PASSPHRASE_ENV_VAR) {
+        // Remove from environment so it's not visible in /proc/self/environ
+        // for the rest of the process lifetime.
+        std::env::remove_var(PASSPHRASE_ENV_VAR);
+        if !env_val.is_empty() {
+            return Ok(env_val.into_bytes());
+        }
+    }
+    let p1 = get_passphrase(prompt, None)?;
+    let p2 = get_passphrase(confirm_prompt, None)?;
+    if p1 != p2 {
+        let mut p1 = p1;
+        let mut p2 = p2;
+        p1.zeroize();
+        p2.zeroize();
+        return Err("passphrases do not match".into());
+    }
+    let mut p2 = p2;
+    p2.zeroize();
+    Ok(p1)
+}
+
+fn auto_argon2_memory_kib() -> u32 {
+    use sysinfo::System;
+    let mut sys = System::new();
+    sys.refresh_memory();
+    let available_bytes = sys.available_memory();
+    let available_kib = available_bytes / 1024;
+    let quarter = available_kib / 4;
+    let clamped = quarter.clamp(262_144u64, 1_048_576u64);
+    clamped as u32
+}
+
+fn short_fingerprint(data: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    let digest = hasher.finalize();
+    let bytes = &digest[..16];
+    bytes
+        .iter()
+        .map(|b| format!("{:02x}", b))
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
+fn trim_ascii(b: &[u8]) -> &[u8] {
+    match (
+        b.iter().position(|c| !c.is_ascii_whitespace()),
+        b.iter().rposition(|c| !c.is_ascii_whitespace()),
+    ) {
+        (Some(s), Some(e)) => &b[s..=e],
+        _ => &[],
+    }
+}
+
+fn print_usage() {
+    let usage = r#"jfcrypt - Streaming authenticated encryption for large files
+
+USAGE:
+    jfcrypt <command> [options] [file]
+
+COMMANDS:
+    --encrypt, -e       Encrypt (file or STDIN)
+    --decrypt, -d       Decrypt (file or STDIN)
+    --info              Show header info (file or STDIN)
+    --keygen [name]     Generate an X-Wing hybrid KEM keypair
+    --help, -h          Show this help message
+    --version, -v       Show version information
+
+OPTIONS:
+    --base64, -b              Use base64 encoding (text-safe but 33% larger)
+    --armor, -a               Alias for --base64
+    --memory=SIZE, -m=SIZE    Argon2 memory cost (default: 1G)
+                              Accepts: 64M, 256M, 1G, or "auto"
+    --iterations=N, -i=N      Argon2 iterations (default: 3)
+    --keyfile=PATH, -k=PATH   Use a 32-byte keyfile instead of a passphrase
+    --pubkey=PATH             Encrypt with a hybrid public key (from --keygen)
+    --privkey=PATH            Decrypt with a hybrid private key (from --keygen)
+    --output=PATH, -o=PATH    Output file (overrides auto-naming)
+    --no-passphrase           Skip passphrase encryption of private key (--keygen only)
+    --passphrase-fd=N         Read passphrase from file descriptor N
+    --pass-fd=N               (same as --passphrase-fd)
+    --completions SHELL       Print shell completions (bash, zsh, fish)
+    --man                     Print man page (troff)
+
+FILE ARGUMENTS:
+    When a file is given, output is auto-named:
+      jfcrypt -e backup.tar          -> backup.tar.jfc
+      jfcrypt -d backup.tar.jfc      -> backup.tar
+    Without a file, reads STDIN and writes STDOUT (for piping).
+
+PASSPHRASE:
+    Set JFCRYPT_PASSPHRASE environment variable, or enter interactively.
+
+EXAMPLES:
+    # Encrypt a file (output: backup.tar.jfc)
+    jfcrypt -e backup.tar
+
+    # Decrypt a file (output: backup.tar)
+    jfcrypt -d backup.tar.jfc
+
+    # Encrypt with explicit output
+    jfcrypt -e -o=encrypted.bin backup.tar
+
+    # Pipe mode (stdin/stdout)
+    cat backup.tar | jfcrypt -e > backup.tar.jfc
+
+    # Generate an X-Wing hybrid post-quantum keypair (private key encrypted by default)
+    jfcrypt --keygen
+
+    # Generate a named keypair
+    jfcrypt --keygen backup
+
+    # Generate keypair with unencrypted private key (for automation)
+    jfcrypt --keygen --no-passphrase
+
+    # Encrypt with public key (no passphrase needed)
+    jfcrypt -e --pubkey=jfcrypt.pub backup.tar
+
+    # Decrypt with private key
+    jfcrypt -d --privkey=jfcrypt.key backup.tar.jfc
+
+    # Inspect a file's encryption metadata
+    jfcrypt --info backup.tar.jfc
+
+    # Read passphrase from a pipe (avoids shell history)
+    echo -n "secret" | jfcrypt -e --pass-fd=0 backup.tar
+
+SECURITY:
+    - AES-256-GCM with 1MB segments (Tink Streaming AEAD)
+    - Passphrase key derivation using Argon2id
+    - Hybrid post-quantum: X-Wing KEM (X25519 + ML-KEM-768, draft-connolly-cfrg-xwing-kem-10)
+    - Each segment is independently authenticated
+    - Safe for files of any size (streams with constant memory)
+    - Always verify the public key fingerprint out-of-band before encrypting
+    - Public key files (.pub) are not authenticated -- verify fingerprints
+
+"#;
+    eprint!("{}", usage);
+}
+
+const BASH_COMPLETION: &str = r#"# bash completion for jfcrypt
+_jfcrypt() {
+    local cur prev words cword
+    _init_completion || return
+
+    local commands="--encrypt -e --decrypt -d --info --keygen --help -h --version -v"
+    local opts="--base64 -b --armor -a --memory= -m= --iterations= -i= --keyfile= -k= --pubkey= --privkey= --output= -o= --no-passphrase --passphrase-fd= --pass-fd= --completions --man"
+
+    case "$prev" in
+        --completions)
+            COMPREPLY=( $(compgen -W "bash zsh fish" -- "$cur") )
+            return 0
+            ;;
+    esac
+
+    case "$cur" in
+        --keyfile=*|--pubkey=*|--privkey=*|--output=*|-k=*|-o=*)
+            local prefix="${cur%%=*}="
+            local path="${cur#*=}"
+            COMPREPLY=( $(compgen -f -- "$path") )
+            COMPREPLY=( "${COMPREPLY[@]/#/$prefix}" )
+            return 0
+            ;;
+        --memory=*|-m=*)
+            local prefix="${cur%%=*}="
+            COMPREPLY=( $(compgen -W "auto 64M 256M 512M 1G 2G" -- "${cur#*=}") )
+            COMPREPLY=( "${COMPREPLY[@]/#/$prefix}" )
+            return 0
+            ;;
+        -*)
+            COMPREPLY=( $(compgen -W "$commands $opts" -- "$cur") )
+            return 0
+            ;;
+    esac
+
+    # Default: file completion for positional arguments.
+    COMPREPLY=( $(compgen -f -- "$cur") )
+    return 0
+}
+complete -F _jfcrypt jfcrypt
+"#;
+
+const ZSH_COMPLETION: &str = r#"#compdef jfcrypt
+# zsh completion for jfcrypt
+
+_jfcrypt() {
+    local -a commands opts
+    commands=(
+        '--encrypt[Encrypt (file or STDIN)]'
+        '-e[Encrypt (file or STDIN)]'
+        '--decrypt[Decrypt (file or STDIN)]'
+        '-d[Decrypt (file or STDIN)]'
+        '--info[Show header info]'
+        '--keygen[Generate hybrid X25519+ML-KEM-768 keypair]'
+        '--help[Show help]'
+        '-h[Show help]'
+        '--version[Show version]'
+        '-v[Show version]'
+    )
+    opts=(
+        '--base64[Use base64 encoding]'
+        '-b[Use base64 encoding]'
+        '--armor[Alias for --base64]'
+        '-a[Alias for --base64]'
+        '--memory=[Argon2 memory cost]:size:(auto 64M 256M 512M 1G 2G)'
+        '-m=[Argon2 memory cost]:size:(auto 64M 256M 512M 1G 2G)'
+        '--iterations=[Argon2 iterations]:n:'
+        '-i=[Argon2 iterations]:n:'
+        '--keyfile=[32-byte keyfile]:file:_files'
+        '-k=[32-byte keyfile]:file:_files'
+        '--pubkey=[Hybrid public key]:file:_files'
+        '--privkey=[Hybrid private key]:file:_files'
+        '--output=[Output file]:file:_files'
+        '-o=[Output file]:file:_files'
+        '--no-passphrase[Skip passphrase on --keygen]'
+        '--completions[Print shell completions]:shell:(bash zsh fish)'
+        '--man[Print man page]'
+    )
+    _arguments -s $commands $opts '*:file:_files'
+}
+
+_jfcrypt "$@"
+"#;
+
+const FISH_COMPLETION: &str = r#"# fish completion for jfcrypt
+complete -c jfcrypt -n '__fish_use_subcommand' -l encrypt -s e -d 'Encrypt (file or STDIN)'
+complete -c jfcrypt -n '__fish_use_subcommand' -l decrypt -s d -d 'Decrypt (file or STDIN)'
+complete -c jfcrypt -n '__fish_use_subcommand' -l info -d 'Show header info'
+complete -c jfcrypt -n '__fish_use_subcommand' -l keygen -d 'Generate hybrid keypair'
+complete -c jfcrypt -n '__fish_use_subcommand' -l help -s h -d 'Show help'
+complete -c jfcrypt -n '__fish_use_subcommand' -l version -s v -d 'Show version'
+complete -c jfcrypt -n '__fish_use_subcommand' -l completions -d 'Print shell completions' -xa 'bash zsh fish'
+complete -c jfcrypt -n '__fish_use_subcommand' -l man -d 'Print man page'
+
+complete -c jfcrypt -l base64 -s b -d 'Use base64 encoding'
+complete -c jfcrypt -l armor -s a -d 'Alias for --base64'
+complete -c jfcrypt -l no-passphrase -d 'Skip passphrase on --keygen'
+
+# Option-with-value completions (fish treats =VALUE as arg).
+complete -c jfcrypt -l memory -d 'Argon2 memory cost' -xa 'auto 64M 256M 512M 1G 2G'
+complete -c jfcrypt -s m -d 'Argon2 memory cost' -xa 'auto 64M 256M 512M 1G 2G'
+complete -c jfcrypt -l iterations -d 'Argon2 iterations' -x
+complete -c jfcrypt -s i -d 'Argon2 iterations' -x
+complete -c jfcrypt -l keyfile -d '32-byte keyfile' -r
+complete -c jfcrypt -s k -d '32-byte keyfile' -r
+complete -c jfcrypt -l pubkey -d 'Hybrid public key' -r
+complete -c jfcrypt -l privkey -d 'Hybrid private key' -r
+complete -c jfcrypt -l output -d 'Output file' -r
+complete -c jfcrypt -s o -d 'Output file' -r
+"#;
+
+const MAN_PAGE: &str = r#".TH JFCRYPT 1 "" "jfcrypt" "User Commands"
+.SH NAME
+jfcrypt \- streaming authenticated encryption for large files
+.SH SYNOPSIS
+.B jfcrypt
+.I command
+.RI [ options ]
+.RI [ file ]
+.SH DESCRIPTION
+.B jfcrypt
+is a streaming authenticated-encryption tool using AES-256-GCM with 1 MiB
+segments (Tink Streaming AEAD). It supports passphrase-based key derivation
+via Argon2id and hybrid post-quantum public-key encryption via X25519
+combined with ML-KEM-768 (FIPS 203).
+.PP
+When a file is provided, output is auto-named by appending or stripping the
+.I .jfc
+extension. Without a file, jfcrypt reads STDIN and writes STDOUT.
+.SH COMMANDS
+.TP
+.B \-\-encrypt, \-e
+Encrypt a file or STDIN.
+.TP
+.B \-\-decrypt, \-d
+Decrypt a file or STDIN.
+.TP
+.B \-\-info
+Show the header metadata of an encrypted file as JSON.
+.TP
+.BI \-\-keygen " [name]"
+Generate a hybrid X25519 + ML-KEM-768 keypair. Writes
+.IB name .pub
+and
+.IB name .key
+(default name: jfcrypt).
+.TP
+.B \-\-help, \-h
+Show usage.
+.TP
+.B \-\-version, \-v
+Show version.
+.SH OPTIONS
+.TP
+.B \-\-base64, \-b
+Use base64 encoding for the ciphertext body (text-safe but ~33% larger).
+.TP
+.B \-\-armor, \-a
+Alias for
+.BR \-\-base64 .
+.TP
+.BI \-\-memory= SIZE ", \-m=" SIZE
+Argon2 memory cost. Accepts suffixes (e.g.
+.IR 64M ", " 1G )
+or the literal
+.I auto
+to pick a value based on available RAM (clamped to [256 MiB, 1 GiB]).
+Default: 1G.
+.TP
+.BI \-\-iterations= N ", \-i=" N
+Argon2 iterations. Default: 3.
+.TP
+.BI \-\-keyfile= PATH ", \-k=" PATH
+Use a 32-byte keyfile instead of a passphrase.
+.TP
+.BI \-\-pubkey= PATH
+Encrypt with a hybrid public key produced by
+.BR \-\-keygen .
+.TP
+.BI \-\-privkey= PATH
+Decrypt with a hybrid private key produced by
+.BR \-\-keygen .
+.TP
+.BI \-\-output= PATH ", \-o=" PATH
+Override the auto-named output file.
+.TP
+.B \-\-no\-passphrase
+Used with
+.BR \-\-keygen :
+write the private key unencrypted.
+.TP
+.BI \-\-completions " SHELL"
+Print a shell completion script (bash, zsh, or fish) to stdout.
+.TP
+.B \-\-man
+Print this man page (troff) to stdout.
+.SH EXAMPLES
+.PP
+Encrypt a file with a passphrase:
+.PP
+.RS
+.nf
+jfcrypt -e backup.tar
+.fi
+.RE
+.PP
+Decrypt a file:
+.PP
+.RS
+.nf
+jfcrypt -d backup.tar.jfc
+.fi
+.RE
+.PP
+Generate a hybrid keypair and encrypt to it:
+.PP
+.RS
+.nf
+jfcrypt --keygen backup
+jfcrypt -e --pubkey=backup.pub data.tar
+jfcrypt -d --privkey=backup.key data.tar.jfc
+.fi
+.RE
+.PP
+Stream over a pipe with ASCII armor:
+.PP
+.RS
+.nf
+tar c dir | jfcrypt -a -e > dir.tar.jfc
+.fi
+.RE
+.PP
+Low-memory Argon2 on a small VM:
+.PP
+.RS
+.nf
+jfcrypt --memory=auto -e backup.tar
+.fi
+.RE
+.SH ENVIRONMENT
+.TP
+.B JFCRYPT_PASSPHRASE
+If set and non-empty, used as the passphrase instead of prompting. The
+variable is removed from the environment after being read.
+.SH FILES
+.TP
+.I *.jfc
+Conventional extension for jfcrypt-encrypted files. When encrypting,
+.I file
+becomes
+.IR file .jfc ;
+when decrypting,
+.I file.jfc
+becomes
+.IR file .
+.SH SECURITY NOTES
+.IP \(bu 2
+Passphrase-based encryption uses Argon2id. Defaults are time=3,
+memory=1 GiB, threads=4. On constrained hosts use
+.B \-\-memory=auto
+or a smaller explicit value; decryption requires the same memory cost.
+.IP \(bu 2
+Public-key mode uses a hybrid KEM: X25519 combined with ML-KEM-768 (FIPS
+203). The derived secret is fed through HKDF-SHA-256 before AEAD use.
+.IP \(bu 2
+Passphrases and key material are zeroized in memory when possible, but
+swap and core dumps may persist secrets. Disable swap/coredumps or use
+an encrypted swap device when handling sensitive data.
+.IP \(bu 2
+Each 1 MiB segment is independently authenticated; truncation and
+re-ordering are detected.
+.SH SEE ALSO
+.BR gpg (1),
+.BR age (1)
+.SH AUTHORS
+The jfcrypt authors.
+"#;
