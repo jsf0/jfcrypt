@@ -81,4 +81,21 @@ impl Error {
     pub fn crypto<S: Into<String>>(msg: S) -> Self {
         Error::Crypto(msg.into())
     }
+
+    /// Convert an `std::io::Error` into a jfcrypt error, recovering a
+    /// jfcrypt [`Error`] that was tunneled through the io layer (as happens
+    /// when our `Read`/`Write` adapters run inside `std::io::copy`). This
+    /// avoids double-wrapping like "decryption failed: jfcrypt: decryption
+    /// failed: ..." and keeps plain io errors (e.g. disk full on the
+    /// destination) reported as io errors rather than crypto failures.
+    pub fn from_io(e: std::io::Error) -> Self {
+        if e.get_ref().is_some_and(|inner| inner.is::<Error>()) {
+            *e.into_inner()
+                .expect("get_ref returned Some")
+                .downcast::<Error>()
+                .expect("checked with is::<Error>")
+        } else {
+            Error::Io(e)
+        }
+    }
 }

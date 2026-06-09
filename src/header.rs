@@ -91,23 +91,8 @@ impl Header {
         // that the value is accepted; no action needed.
         match self.kdf.algorithm.as_str() {
             KDF_ARGON2ID => {
-                if self.kdf.time < 1 {
-                    return Err(Error::invalid_header("argon2 time must be at least 1"));
-                }
-                if self.kdf.memory < 1024 {
-                    return Err(Error::invalid_header(
-                        "argon2 memory must be at least 1 MB (1024 KB)",
-                    ));
-                }
-                if self.kdf.memory > 16 * 1024 * 1024 {
-                    return Err(Error::invalid_header("argon2 memory exceeds 16 GB limit"));
-                }
-                if self.kdf.threads < 1 {
-                    return Err(Error::invalid_header("argon2 threads must be at least 1"));
-                }
-                if self.kdf.threads > 64 {
-                    return Err(Error::invalid_header("argon2 threads exceeds 64 limit"));
-                }
+                crate::check_argon2_params(self.kdf.time, self.kdf.memory, self.kdf.threads)
+                    .map_err(Error::invalid_header)?;
                 if self.kdf.keylen != 32 {
                     return Err(Error::invalid_header("key length must be 32"));
                 }

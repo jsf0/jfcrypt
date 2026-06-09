@@ -13,7 +13,9 @@ use crate::keysource::KeySource;
 /// Decrypt all of `src` into `dst`.
 pub fn decrypt<R: Read, W: Write>(mut dst: W, src: R, key: &mut KeySource) -> Result<()> {
     let mut result = DecryptingReader::new(src, key)?;
-    std::io::copy(&mut result, &mut dst).map_err(|e| Error::decrypt_failed(e.to_string()))?;
+    // from_io recovers a jfcrypt error tunneled through the reader, and
+    // keeps plain write-side io errors (e.g. disk full) reported as such.
+    std::io::copy(&mut result, &mut dst).map_err(Error::from_io)?;
     Ok(())
 }
 

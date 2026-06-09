@@ -51,6 +51,46 @@ pub const DEFAULT_ARGON2_TIME: u32 = 3;
 pub const DEFAULT_ARGON2_THREADS: u8 = 4;
 pub const DEFAULT_KEY_LEN: u32 = 32;
 
+/// Bounds on Argon2 parameters, enforced symmetrically at encrypt time (so
+/// we never produce a file we'd refuse to read back) and at header-parse
+/// time (so a crafted header can't demand unbounded CPU or memory).
+pub const MAX_ARGON2_TIME: u32 = 4096;
+pub const MIN_ARGON2_MEMORY_KIB: u32 = 1024; // 1 MiB
+pub const MAX_ARGON2_MEMORY_KIB: u32 = 16 * 1024 * 1024; // 16 GiB
+pub const MAX_ARGON2_THREADS: u8 = 64;
+
+/// Validate Argon2 parameters against the shared bounds. Returns a
+/// human-readable message; callers wrap it in the error variant appropriate
+/// to their context (header parsing vs. key derivation).
+pub(crate) fn check_argon2_params(
+    time: u32,
+    memory_kib: u32,
+    threads: u8,
+) -> std::result::Result<(), String> {
+    if time < 1 {
+        return Err("argon2 time must be at least 1".into());
+    }
+    if time > MAX_ARGON2_TIME {
+        return Err(format!("argon2 time exceeds {} limit", MAX_ARGON2_TIME));
+    }
+    if memory_kib < MIN_ARGON2_MEMORY_KIB {
+        return Err("argon2 memory must be at least 1 MB (1024 KB)".into());
+    }
+    if memory_kib > MAX_ARGON2_MEMORY_KIB {
+        return Err("argon2 memory exceeds 16 GB limit".into());
+    }
+    if threads < 1 {
+        return Err("argon2 threads must be at least 1".into());
+    }
+    if threads > MAX_ARGON2_THREADS {
+        return Err(format!(
+            "argon2 threads exceeds {} limit",
+            MAX_ARGON2_THREADS
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) const SALT_LEN: usize = 16;
 pub(crate) const ALGORITHM_AES256_GCM_HKDF: &str = "AES256-GCM-HKDF-1MB";
 pub(crate) const KDF_ARGON2ID: &str = "argon2id";

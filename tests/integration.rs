@@ -74,7 +74,15 @@ fn wrong_key_fails() {
     encrypt(&mut ct, Cursor::new(pt), &mut ks, None).unwrap();
     let mut ks2 = key_from_raw_bytes(k2);
     let mut out = Vec::new();
-    assert!(decrypt(&mut out, Cursor::new(&ct), &mut ks2).is_err());
+    let err = decrypt(&mut out, Cursor::new(&ct), &mut ks2).unwrap_err();
+    // The tunneled error must be unwrapped, not re-wrapped ("decryption
+    // failed: jfcrypt: decryption failed: ...").
+    assert_eq!(
+        err.to_string().matches("decryption failed").count(),
+        1,
+        "doubled error prefix: {}",
+        err
+    );
 }
 
 #[test]
@@ -241,24 +249,124 @@ fn header_size_limit() {
 }
 
 #[test]
-fn encrypting_writer_dropped_without_finish_warns_or_finalizes() {
-    // Drop path: the Drop impl best-effort calls finish_inner when not
-    // panicking, emitting the anti-truncation final segment. Result is a
-    // valid, decryptable ciphertext.
+fn encrypting_writer_dropped_without_finish_does_not_authenticate() {
+    // Drop must NOT finalize the stream: emitting the last-segment marker
+    // would authenticate output that may have been cut short by an error,
+    // defeating truncation detection. An abandoned writer's output must
+    // fail decryption.
     let k = rand_key();
-    let pt = b"dropped without finish";
     let mut ct = Vec::new();
     {
         let mut ks = key_from_raw_bytes(k);
         let mut w = EncryptingWriter::new(&mut ct, &mut ks, None).unwrap();
-        w.write_all(pt).unwrap();
+        w.write_all(b"dropped without finish").unwrap();
         // Intentionally drop without finish().
     }
-    // Output should be decryptable (Drop finalized it).
     let mut ks2 = key_from_raw_bytes(k);
     let mut out = Vec::new();
-    decrypt(&mut out, Cursor::new(&ct), &mut ks2).expect("drop finalizes stream");
-    assert_eq!(out, pt);
+    assert!(
+        decrypt(&mut out, Cursor::new(&ct), &mut ks2).is_err(),
+        "unterminated stream must not decrypt"
+    );
+}
+
+/// Yields some bytes, then fails — simulates a source I/O error mid-encrypt.
+struct FailingReader {
+    good: Vec<u8>,
+    pos: usize,
+}
+
+impl Read for FailingReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.pos < self.good.len() {
+            let n = (self.good.len() - self.pos).min(buf.len());
+            buf[..n].copy_from_slice(&self.good[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        } else {
+            Err(std::io::Error::other("simulated disk read failure"))
+        }
+    }
+}
+
+#[test]
+fn source_error_does_not_authenticate_partial_stream() {
+    // If the plaintext source fails mid-encryption, the (partial) output
+    // must not decrypt cleanly — otherwise a stream cut short by an error
+    // is indistinguishable from a complete one.
+    let k = rand_key();
+    let mut ks = key_from_raw_bytes(k);
+    let mut ct = Vec::new();
+    let src = FailingReader {
+        good: b"partial data before the I/O error".to_vec(),
+        pos: 0,
+    };
+    assert!(
+        encrypt(&mut ct, src, &mut ks, None).is_err(),
+        "encrypt must report the source error"
+    );
+
+    let mut ks2 = key_from_raw_bytes(k);
+    let mut out = Vec::new();
+    assert!(
+        decrypt(&mut out, Cursor::new(&ct), &mut ks2).is_err(),
+        "partial stream must not decrypt"
+    );
+}
+
+#[test]
+fn out_of_bounds_argon2_params_rejected_at_encrypt_time() {
+    // Encrypt-time bounds must mirror the decrypt-side header validation;
+    // otherwise we produce files jfcrypt itself refuses to read back.
+    // (These are checked before key derivation, so the huge values are
+    // never actually allocated/iterated.)
+    let cases = [
+        Options {
+            format: Format::Binary,
+            argon2_memory: 17 * 1024 * 1024, // > 16 GiB limit
+            argon2_time: 1,
+            argon2_threads: 1,
+        },
+        Options {
+            format: Format::Binary,
+            argon2_memory: 64 * 1024,
+            argon2_time: 5000, // > 4096 limit
+            argon2_threads: 1,
+        },
+        Options {
+            format: Format::Binary,
+            argon2_memory: 64 * 1024,
+            argon2_time: 1,
+            argon2_threads: 65, // > 64 limit
+        },
+    ];
+    for opts in &cases {
+        let mut ks = key_from_passphrase(b"pw");
+        let mut ct = Vec::new();
+        assert!(
+            encrypt(&mut ct, Cursor::new(b"x" as &[u8]), &mut ks, Some(opts)).is_err(),
+            "params {:?} must be rejected at encrypt time",
+            opts
+        );
+    }
+}
+
+#[test]
+fn excessive_argon2_time_header_rejected() {
+    // A crafted header demanding unbounded Argon2 time must be rejected at
+    // parse time, before any key derivation work happens.
+    let hdr = concat!(
+        r#"{"version":"1.0.0","algorithm":"AES256-GCM-HKDF-1MB","format":"binary","#,
+        r#""kdf":{"algorithm":"argon2id","salt":"AAAAAAAAAAAAAAAAAAAAAA==","#,
+        r#""time":4294967295,"memory":1048576,"threads":4,"keylen":32}}"#,
+        "\n"
+    );
+    let err = parse_header(&mut Cursor::new(hdr.as_bytes())).unwrap_err();
+    assert!(
+        err.to_string().contains("argon2 time exceeds"),
+        "unexpected error: {}",
+        err
+    );
 }
 
 #[test]

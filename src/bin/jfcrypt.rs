@@ -17,8 +17,8 @@ use zeroize::Zeroize;
 
 use jfcrypt::{
     decrypt, encrypt, generate_key_pair, parse_header, EncryptingWriter, Format, KeySource,
-    Options, DEFAULT_ARGON2_MEMORY, DEFAULT_ARGON2_THREADS, DEFAULT_ARGON2_TIME, VERSION,
-    XWING_PRIVATE_KEY_LEN,
+    Options, DEFAULT_ARGON2_MEMORY, DEFAULT_ARGON2_THREADS, DEFAULT_ARGON2_TIME,
+    MAX_ARGON2_MEMORY_KIB, MAX_ARGON2_TIME, VERSION, XWING_PRIVATE_KEY_LEN,
 };
 
 const SEALED_EXT: &str = ".jfc";
@@ -98,21 +98,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         } else if let Some(v) = arg.strip_prefix("-m=") {
             co.memory = Some(parse_memory(v)?);
         } else if let Some(v) = arg.strip_prefix("--iterations=") {
-            let n: u32 = v
-                .parse()
-                .map_err(|e| format!("invalid iterations value: {}", e))?;
-            if n < 1 {
-                return Err("iterations must be at least 1".into());
-            }
-            co.iterations = Some(n);
+            co.iterations = Some(parse_iterations(v)?);
         } else if let Some(v) = arg.strip_prefix("-i=") {
-            let n: u32 = v
-                .parse()
-                .map_err(|e| format!("invalid iterations value: {}", e))?;
-            if n < 1 {
-                return Err("iterations must be at least 1".into());
-            }
-            co.iterations = Some(n);
+            co.iterations = Some(parse_iterations(v)?);
         } else if let Some(v) = arg.strip_prefix("--keyfile=") {
             co.keyfile = Some(v.to_string());
         } else if let Some(v) = arg.strip_prefix("-k=") {
@@ -170,16 +158,26 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 return Err("--privkey cannot be used with --encrypt, use --pubkey".into());
             }
             let input_file = co.positional.first().cloned();
-            let (src, dst) = open_io(input_file.as_deref(), co.output_file.as_deref(), true)?;
-            do_encrypt(src, dst, &co, &opts)?;
+            let (src, dst, out_path) =
+                open_io(input_file.as_deref(), co.output_file.as_deref(), true)?;
+            let res = do_encrypt(src, dst, &co, &opts);
+            if res.is_err() {
+                remove_failed_output(out_path.as_deref());
+            }
+            res?;
         }
         "--decrypt" | "-d" => {
             if co.pubkey_file.is_some() {
                 return Err("--pubkey cannot be used with --decrypt, use --privkey".into());
             }
             let input_file = co.positional.first().cloned();
-            let (src, dst) = open_io(input_file.as_deref(), co.output_file.as_deref(), false)?;
-            do_decrypt(src, dst, &co)?;
+            let (src, dst, out_path) =
+                open_io(input_file.as_deref(), co.output_file.as_deref(), false)?;
+            let res = do_decrypt(src, dst, &co);
+            if res.is_err() {
+                remove_failed_output(out_path.as_deref());
+            }
+            res?;
         }
         "--info" => {
             let input_file = co.positional.first().cloned();
@@ -197,7 +195,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             print_usage();
         }
         "--version" | "-v" => {
-            eprintln!("jfcrypt version {}", VERSION);
+            println!("jfcrypt version {}", VERSION);
         }
         other => {
             print_usage();
@@ -239,11 +237,14 @@ impl Write for Out {
     }
 }
 
+/// Open input/output streams. The third element is the path of the output
+/// file we created (always with `create_new`), so the caller can remove it
+/// if the operation fails; `None` when writing to stdout.
 fn open_io(
     input_file: Option<&str>,
     output_file: Option<&str>,
     encrypting: bool,
-) -> Result<(In, Out), Box<dyn std::error::Error>> {
+) -> Result<(In, Out, Option<String>), Box<dyn std::error::Error>> {
     if input_file.is_none() {
         if let Some(path) = output_file {
             let f = std::fs::OpenOptions::new()
@@ -251,9 +252,9 @@ fn open_io(
                 .create_new(true)
                 .open(path)
                 .map_err(|e| format!("failed to create output file: {}", e))?;
-            return Ok((In::Stdin, Out::File(f)));
+            return Ok((In::Stdin, Out::File(f), Some(path.to_string())));
         }
-        return Ok((In::Stdin, Out::Stdout));
+        return Ok((In::Stdin, Out::Stdout, None));
     }
     let input_file = input_file.unwrap();
     let src =
@@ -276,7 +277,16 @@ fn open_io(
         .create_new(true)
         .open(&out_path)
         .map_err(|e| format!("failed to create output file: {}", e))?;
-    Ok((In::File(src), Out::File(dst)))
+    Ok((In::File(src), Out::File(dst), Some(out_path)))
+}
+
+/// Remove the output file of a failed encrypt/decrypt. We created it with
+/// `create_new`, so leaving it behind both blocks the retry ("File exists")
+/// and leaves partial data on disk.
+fn remove_failed_output(path: Option<&str>) {
+    if let Some(p) = path {
+        let _ = fs::remove_file(p);
+    }
 }
 
 /// Accept only 32-byte X-Wing private key seeds.
@@ -435,29 +445,19 @@ fn run_keygen(
         }
     }
 
-    let pub_b64 = format!("{}\n", B64.encode(&pub_bytes));
-    {
-        let mut pf = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&pub_path)
-            .map_err(|e| format!("failed to write public key: {}", e))?;
-        pf.write_all(pub_b64.as_bytes())
-            .map_err(|e| format!("failed to write public key: {}", e))?;
-    }
-    // 0600 on the private key.
-    write_file_mode(&priv_path, 0o600, |f| {
-        if no_passphrase {
-            let mut line = format!("{}\n", B64.encode(sk)).into_bytes();
-            f.write_all(&line)?;
-            line.zeroize();
-        } else {
+    // Build the private-key file contents before touching the filesystem,
+    // so passphrase-entry or sealing failures leave nothing behind.
+    let priv_contents: Result<Vec<u8>, Box<dyn std::error::Error>> = if no_passphrase {
+        let mut line = B64.encode(sk).into_bytes();
+        line.push(b'\n');
+        Ok(line)
+    } else {
+        (|| {
             let mut pass = get_passphrase_with_confirm(
                 "Enter passphrase for private key: ",
                 "Confirm passphrase: ",
                 passphrase_fd,
-            )
-            .map_err(|e| io::Error::other(e.to_string()))?;
+            )?;
             let mut ks = KeySource::from_passphrase(&pass);
             pass.zeroize();
 
@@ -468,18 +468,46 @@ fn run_keygen(
                 argon2_threads: opts.argon2_threads,
             };
             let mut sealed = Vec::new();
-            {
-                let mut w = EncryptingWriter::new(&mut sealed, &mut ks, Some(&enc_opts))
-                    .map_err(|e| io::Error::other(e.to_string()))?;
-                w.write_all(&sk)?;
-                w.finish().map_err(|e| io::Error::other(e.to_string()))?;
-            }
-            f.write_all(&sealed)?;
+            let mut w = EncryptingWriter::new(&mut sealed, &mut ks, Some(&enc_opts))?;
+            w.write_all(&sk)?;
+            w.finish()?;
+            Ok(sealed)
+        })()
+    };
+    let mut priv_contents = match priv_contents {
+        Ok(v) => v,
+        Err(e) => {
+            sk.zeroize();
+            return Err(e);
         }
-        Ok(())
-    })
-    .map_err(|e| format!("failed to write private key: {}", e))?;
+    };
     sk.zeroize();
+
+    // Write the private key FIRST (0600). The reverse order can leave a
+    // usable .pub whose private key was never stored — anything encrypted
+    // to it would be permanently unrecoverable.
+    if let Err(e) = write_file_mode(&priv_path, 0o600, |f| f.write_all(&priv_contents)) {
+        priv_contents.zeroize();
+        let _ = fs::remove_file(&priv_path);
+        return Err(format!("failed to write private key: {}", e).into());
+    }
+    priv_contents.zeroize();
+
+    let mut pub_b64 = B64.encode(&pub_bytes).into_bytes();
+    pub_b64.push(b'\n');
+    let pub_res = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&pub_path)
+        .and_then(|mut pf| pf.write_all(&pub_b64));
+    if let Err(e) = pub_res {
+        // Remove both halves: a private key without its public key is
+        // harmless but useless, and leftovers block the retry.
+        let _ = fs::remove_file(&pub_path);
+        let _ = fs::remove_file(&priv_path);
+        return Err(format!("failed to write public key: {}", e).into());
+    }
+
     eprintln!("Public key:  {}", pub_path);
     if no_passphrase {
         eprintln!("Private key: {} (unencrypted)", priv_path);
@@ -542,8 +570,10 @@ fn parse_memory(s: &str) -> Result<u32, String> {
     };
     let v: u64 = num_part.parse().map_err(|e| format!("{}", e))?;
     let result = v.saturating_mul(multiplier);
-    if result > u32::MAX as u64 {
-        return Err("memory value too large".into());
+    // Mirror the decrypt-side header limits: anything outside them would
+    // produce a file jfcrypt itself refuses to read back.
+    if result > MAX_ARGON2_MEMORY_KIB as u64 {
+        return Err("memory exceeds the 16GB maximum".into());
     }
     if result < 1024 {
         return Err("memory must be at least 1MB".into());
@@ -551,20 +581,57 @@ fn parse_memory(s: &str) -> Result<u32, String> {
     Ok(result as u32)
 }
 
+fn parse_iterations(v: &str) -> Result<u32, String> {
+    let n: u32 = v
+        .parse()
+        .map_err(|e| format!("invalid iterations value: {}", e))?;
+    if n < 1 {
+        return Err("iterations must be at least 1".into());
+    }
+    // Mirror the decrypt-side header limit.
+    if n > MAX_ARGON2_TIME {
+        return Err(format!(
+            "iterations exceeds the {} maximum",
+            MAX_ARGON2_TIME
+        ));
+    }
+    Ok(n)
+}
+
 fn read_passphrase_from_fd(fd: i32) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-    use std::io::BufRead;
+    use std::mem::ManuallyDrop;
     use std::os::fd::FromRawFd;
-    let file = unsafe { std::fs::File::from_raw_fd(fd) };
-    let mut reader = io::BufReader::new(file);
-    let mut line = String::new();
-    reader
-        .read_line(&mut line)
-        .map_err(|e| format!("failed to read passphrase from fd {}: {}", fd, e))?;
-    let pass = line
-        .trim_end_matches('\n')
-        .trim_end_matches('\r')
-        .as_bytes()
-        .to_vec();
+    if fd < 0 {
+        return Err(format!("invalid file descriptor: {}", fd).into());
+    }
+    // ManuallyDrop: we borrow the fd from the caller, we don't own it.
+    // Letting the File close it would break later reads when the same fd is
+    // also the data source (e.g. --pass-fd=0 with plaintext on stdin).
+    let mut file = ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(fd) });
+    // Read one byte at a time so we consume exactly the passphrase line and
+    // leave any following bytes (e.g. piped plaintext on fd 0) unread.
+    // Buffered reads would slurp and silently discard them.
+    let mut pass = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        match file.read(&mut byte) {
+            Ok(0) => break,
+            Ok(_) => {
+                if byte[0] == b'\n' {
+                    break;
+                }
+                pass.push(byte[0]);
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                pass.zeroize();
+                return Err(format!("failed to read passphrase from fd {}: {}", fd, e).into());
+            }
+        }
+    }
+    while pass.last() == Some(&b'\r') {
+        pass.pop();
+    }
     Ok(pass)
 }
 

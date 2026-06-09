@@ -267,6 +267,7 @@ let (seed, pub_key) = generate_key_pair()?;
 - ML-KEM implicit rejection prevents decapsulation oracles
 - Key material is zeroized on drop (AES round keys, KEM secrets, passphrases, derived keys)
 - Core dumps are disabled at startup via `setrlimit(RLIMIT_CORE, 0)`
+- Argon2 header parameters are bounded (time ≤ 4096, 1 MiB ≤ memory ≤ 16 GiB, threads ≤ 64), enforced identically when encrypting and when parsing headers, limiting resource-exhaustion attacks from crafted headers
 
 ### Operational security notes
 

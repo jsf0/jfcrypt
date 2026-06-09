@@ -125,6 +125,13 @@ impl<W: Write> StreamEncryptor<W> {
         Ok(())
     }
 
+    /// Abandon the stream without emitting the final segment, wiping any
+    /// buffered plaintext. The output written so far is unterminated and
+    /// will NOT decrypt — which is exactly right for an aborted stream.
+    pub fn abort(mut self) {
+        self.buf.zeroize();
+    }
+
     /// Finalize encryption: emits the final segment with the last-flag set.
     /// Must be called exactly once; subsequent calls are a no-op.
     pub fn finish(mut self) -> Result<W> {
@@ -160,7 +167,8 @@ impl<W: Write> Write for StreamEncryptor<W> {
             // whatever remains (possibly empty buffer -> 0-byte payload +
             // tag). That matches Tink's behavior.
             if let Err(e) = self.flush_segment(false) {
-                return Err(std::io::Error::other(e.to_string()));
+                // Tunnel the real error; Error::from_io recovers it.
+                return Err(std::io::Error::other(e));
             }
         }
         Ok(total)
@@ -329,7 +337,8 @@ impl<R: Read> Read for StreamDecryptor<R> {
             match self.decrypt_next() {
                 Ok(true) => continue,
                 Ok(false) => return Ok(0),
-                Err(e) => return Err(std::io::Error::other(e.to_string())),
+                // Tunnel the real error; Error::from_io recovers it.
+                Err(e) => return Err(std::io::Error::other(e)),
             }
         }
     }

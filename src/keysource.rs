@@ -150,6 +150,10 @@ impl PassphraseKey {
         if self.passphrase.is_empty() {
             return Err(Error::EmptyPassphrase);
         }
+        // Same bounds the decryptor enforces on the header — never produce
+        // a file that jfcrypt itself would refuse to read back.
+        crate::check_argon2_params(opts.argon2_time, opts.argon2_memory, opts.argon2_threads)
+            .map_err(Error::crypto)?;
         let mut salt = vec![0u8; SALT_LEN];
         rand::thread_rng().fill_bytes(&mut salt);
         let key = derive_argon2id(
@@ -191,6 +195,13 @@ impl PassphraseKey {
                 SALT_LEN,
                 salt.len()
             )));
+        }
+        // Headers parsed via `parse_header` are already validated; this
+        // guards direct API callers passing arbitrary `KdfParams`.
+        crate::check_argon2_params(params.time, params.memory, params.threads)
+            .map_err(Error::crypto)?;
+        if params.keylen != 32 {
+            return Err(Error::crypto("key length must be 32"));
         }
         derive_argon2id(
             &self.passphrase,

@@ -19,27 +19,34 @@ pub fn encrypt<R: Read, W: Write>(
     opts: Option<&Options>,
 ) -> Result<()> {
     let mut w = EncryptingWriter::new(&mut dst, key, opts)?;
-    let _ = std::io::copy(&mut src, &mut w).map_err(Error::Io)?;
-    w.finish()?;
-    Ok(())
+    match std::io::copy(&mut src, &mut w) {
+        Ok(_) => w.finish(),
+        Err(e) => {
+            // Leave the output unterminated so it cannot decrypt; a partial
+            // stream must never authenticate as a complete one.
+            w.abort();
+            Err(Error::from_io(e))
+        }
+    }
 }
 
 /// Streaming writer. Writes the jfcrypt header on construction, accepts
 /// plaintext via [`std::io::Write`], and finalizes on [`finish`][Self::finish].
 ///
-/// If the value is dropped without calling [`finish`][Self::finish] and we
-/// are not currently unwinding a panic, [`Drop`] will best-effort attempt to
-/// finalize (emitting the anti-truncation marker segment) and write a warning
-/// to stderr if that fails. Callers that want error propagation MUST call
-/// `finish` explicitly.
+/// Call [`finish`][Self::finish] on success. If the value is dropped (or
+/// [`abort`][Self::abort]ed) without `finish`, the stream is left
+/// unterminated and the output WILL NOT decrypt. This is deliberate:
+/// emitting the final-segment marker from `Drop` would authenticate a
+/// stream that may have been cut short by an error, making truncated output
+/// indistinguishable from complete output and defeating the anti-truncation
+/// guarantee.
 pub struct EncryptingWriter<'a, W: Write + 'a> {
     // Inner chain: dst -> BufWriter -> [B64 encoder?] -> Tink stream encryptor.
-    // `Option` so finalization can `take()` the inner values out in both
-    // `finish(self)` and `Drop` paths.
+    // `Option` so `finish(self)` can `take()` the inner value out; `None`
+    // after finish/abort.
     stream: Option<StreamEncryptor<OutputChain<'a, W>>>,
     // Derived key is kept purely so it stays alive + zeroized on drop.
     _key: Zeroizing<Vec<u8>>,
-    finished: bool,
 }
 
 // Box the larger Base64 arm to silence `large_enum_variant`.
@@ -93,25 +100,15 @@ impl<'a, W: Write + 'a> EncryptingWriter<'a, W> {
         Ok(EncryptingWriter {
             stream: Some(stream),
             _key: derived_key,
-            finished: false,
         })
     }
 
     /// Finalize the stream, emit the final Tink segment, flush base64/buffers.
     /// Consumes `self` — the typical success path.
     pub fn finish(mut self) -> Result<()> {
-        self.finish_inner()
-    }
-
-    fn finish_inner(&mut self) -> Result<()> {
-        if self.finished {
+        let Some(stream) = self.stream.take() else {
             return Ok(());
-        }
-        self.finished = true;
-        let stream = self
-            .stream
-            .take()
-            .expect("stream is Some until finish_inner is called exactly once");
+        };
         let chain = stream.finish()?;
         match chain {
             OutputChain::Binary(mut b) => {
@@ -127,6 +124,15 @@ impl<'a, W: Write + 'a> EncryptingWriter<'a, W> {
             }
         }
         Ok(())
+    }
+
+    /// Abandon the stream without finalizing, wiping buffered plaintext.
+    /// The output written so far is unterminated and will not decrypt. Use
+    /// after an error when the partial output is going to be discarded.
+    pub fn abort(mut self) {
+        if let Some(stream) = self.stream.take() {
+            stream.abort();
+        }
     }
 }
 
@@ -147,18 +153,19 @@ impl<W: Write> Write for EncryptingWriter<'_, W> {
 
 impl<W: Write> Drop for EncryptingWriter<'_, W> {
     fn drop(&mut self) {
-        if self.finished {
-            return;
-        }
-        if std::thread::panicking() {
-            // Don't double-panic; the caller has bigger problems.
-            return;
-        }
-        if let Err(e) = self.finish_inner() {
+        let Some(stream) = self.stream.take() else {
+            return; // finish() or abort() already consumed the stream.
+        };
+        // SECURITY: do NOT finalize here. Emitting the final (last=true)
+        // segment from Drop would authenticate a stream that may have been
+        // cut short by an error, defeating truncation detection. Wipe the
+        // buffered plaintext and leave the output unterminated so that
+        // decryption fails.
+        stream.abort();
+        if !std::thread::panicking() {
             eprintln!(
                 "jfcrypt: warning: EncryptingWriter dropped without finish(); \
-                 best-effort finalize failed: {}",
-                e
+                 output is incomplete and will not decrypt"
             );
         }
     }
