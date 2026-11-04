@@ -268,12 +268,14 @@ let (seed, pub_key) = generate_key_pair()?;
 - Key material is zeroized on drop (AES round keys, KEM secrets, passphrases, derived keys)
 - Core dumps are disabled at startup via `setrlimit(RLIMIT_CORE, 0)`
 - Argon2 header parameters are bounded (time ≤ 4096, 1 MiB ≤ memory ≤ 16 GiB, threads ≤ 64), enforced identically when encrypting and when parsing headers, limiting resource-exhaustion attacks from crafted headers
+- The header `version` is pinned to the supported set (`1.0.0`, the version emitted by both the Go tool and this port); unknown versions are rejected rather than mis-parsed
 
 ### Operational security notes
 
 - Always verify the public key fingerprint before encrypting
 - Public key files are not signed -- an attacker with filesystem access can substitute their own
 - Use `--pass-fd=N` instead of `JFCRYPT_PASSPHRASE` to avoid passphrase leakage to shell history
+- jfcrypt warns on stderr when a keyfile or private key file is group/world-accessible; keep secret key material at mode `600`
 - Consider disabling swap or using encrypted swap when handling sensitive data
 - File size is not hidden -- ciphertext length reveals plaintext length to within 16 bytes
 - The Argon2 working memory (~1 GiB) is not zeroized after use (upstream `rust-argon2` limitation)

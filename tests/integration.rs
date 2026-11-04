@@ -512,3 +512,48 @@ fn xwing_streaming_writer_reader() {
     r.read_to_end(&mut out).unwrap();
     assert_eq!(out, b"streaming API X-Wing test");
 }
+
+#[test]
+fn unknown_version_header_rejected() {
+    // Interop guard: "1.0.0" is what the Go tool and this port emit, and it
+    // must parse. Any other version must be refused outright rather than
+    // silently parsed under today's format rules.
+    let ok = br#"{"version":"1.0.0","algorithm":"AES256-GCM-HKDF-1MB","kdf":{"algorithm":"none"}}
+"#;
+    assert!(parse_header(&mut Cursor::new(ok)).is_ok());
+
+    let future = br#"{"version":"2.0.0","algorithm":"AES256-GCM-HKDF-1MB","kdf":{"algorithm":"none"}}
+"#;
+    let err = parse_header(&mut Cursor::new(future)).unwrap_err();
+    assert!(
+        matches!(err, jfcrypt::Error::InvalidHeader(_)),
+        "expected InvalidHeader, got {:?}",
+        err
+    );
+
+    let other = br#"{"version":"0.1","algorithm":"AES256-GCM-HKDF-1MB","kdf":{"algorithm":"none"}}
+"#;
+    assert!(parse_header(&mut Cursor::new(other)).is_err());
+}
+
+#[test]
+fn permissive_keyfile_perms_warn_but_load() {
+    // The permissions check is a stderr warning only: a keyfile created by
+    // another tool under a permissive umask must still load (interop).
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("k.key");
+    let k = rand_key();
+    std::fs::write(&path, &k[..]).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    let mut ks = key_from_keyfile(&path).unwrap();
+    let mut ct = Vec::new();
+    encrypt(&mut ct, Cursor::new(b"perms probe" as &[u8]), &mut ks, None).unwrap();
+    let mut ks2 = key_from_keyfile(&path).unwrap();
+    let mut out = Vec::new();
+    decrypt(&mut out, Cursor::new(&ct), &mut ks2).unwrap();
+    assert_eq!(out, b"perms probe");
+}

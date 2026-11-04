@@ -254,7 +254,30 @@ pub struct KeyfileKey {
     key: [u8; 32],
 }
 
+/// Warn (stderr) when secret key material on disk is group- or
+/// other-accessible. Warning-only by design: keyfiles created by other
+/// tools under a permissive umask must keep loading (interop), following
+/// the warn-not-error convention of ssh(1) for private keys.
+#[cfg(unix)]
+fn warn_if_permissive_perms(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(meta) = std::fs::metadata(path) {
+        let mode = meta.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            eprintln!(
+                "jfcrypt: warning: keyfile {} is group/world-accessible ({:04o}); consider chmod 600",
+                path.display(),
+                mode
+            );
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn warn_if_permissive_perms(_path: &Path) {}
+
 fn load_keyfile(path: &Path) -> Result<KeyfileKey> {
+    warn_if_permissive_perms(path);
     // Wrap in Zeroizing immediately so any panic/early-return on the parse
     // path still wipes the on-disk key material.
     let data = Zeroizing::new(

@@ -12,6 +12,13 @@ use crate::{ALGORITHM_AES256_GCM_HKDF, KDF_ARGON2ID, KDF_NONE, KDF_XWING};
 
 pub const MAX_HEADER_SIZE: usize = 64 * 1024;
 
+/// File-format versions this implementation can read. The header `version`
+/// field is pinned to this set: a header claiming any other version is
+/// rejected outright rather than risk being mis-parsed under today's rules.
+/// `"1.0.0"` is what both the Go `jfcrypt` tool and this port emit, so
+/// pinning it preserves byte-for-byte interop (see `testfile.enc`).
+pub const SUPPORTED_VERSIONS: &[&str] = &["1.0.0"];
+
 /// Output encoding format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -83,6 +90,13 @@ impl Header {
     pub fn validate(&self) -> Result<()> {
         if self.version.is_empty() {
             return Err(Error::invalid_header("missing version"));
+        }
+        if !SUPPORTED_VERSIONS.contains(&self.version.as_str()) {
+            return Err(Error::invalid_header(format!(
+                "unsupported file format version {:?} (supported: {})",
+                self.version,
+                SUPPORTED_VERSIONS.join(", ")
+            )));
         }
         if self.algorithm != ALGORITHM_AES256_GCM_HKDF {
             return Err(Error::unsupported_algo(self.algorithm.clone()));

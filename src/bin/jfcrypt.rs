@@ -343,12 +343,31 @@ fn do_encrypt<R: Read, W: Write>(
     Ok(())
 }
 
+/// Same warn-only convention as the library's keyfile loader, applied to
+/// private key files the CLI reads directly (the seed inside is the most
+/// sensitive material in the tool).
+#[cfg(unix)]
+fn warn_if_permissive_privkey(path: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(meta) = fs::metadata(path) {
+        let mode = meta.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            eprintln!(
+                "jfcrypt: warning: private key file {} is group/world-accessible ({:04o}); consider chmod 600",
+                path, mode
+            );
+        }
+    }
+}
+
 fn do_decrypt<R: Read, W: Write>(
     src: R,
     mut dst: W,
     co: &CliOpts,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(path) = &co.privkey_file {
+        #[cfg(unix)]
+        warn_if_permissive_privkey(path);
         let mut data = fs::read(path).map_err(|e| format!("failed to read private key: {}", e))?;
         // Encrypted private key file starts with '{' (JSON header).
         let is_encrypted = {
@@ -1074,6 +1093,13 @@ an encrypted swap device when handling sensitive data.
 .IP \(bu 2
 Each 1 MiB segment is independently authenticated; truncation and
 re-ordering are detected.
+.IP \(bu 2
+jfcrypt warns (on stderr) when a keyfile or private key file is group- or
+world-accessible; keep secret key material at mode 600.
+.IP \(bu 2
+The file header carries a format version, pinned to the set of versions
+this build understands; files claiming an unknown version are refused
+rather than mis-read.
 .SH SEE ALSO
 .BR gpg (1),
 .BR age (1)
