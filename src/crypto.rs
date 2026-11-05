@@ -27,7 +27,7 @@ use hkdf::Hkdf;
 use rand::RngCore;
 use sha2::Sha256;
 use std::io::{Read, Write};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::errors::{Error, Result};
 
@@ -68,7 +68,10 @@ pub struct StreamEncryptor<W: Write> {
     cipher: Aes256Gcm,
     nonce_prefix: [u8; NONCE_PREFIX_LEN],
     segment: u32,
-    buf: Vec<u8>,
+    // Plaintext staging buffer. `Zeroizing` so every abandonment path
+    // (error unwinding, a writer dropped without finish/abort) wipes it,
+    // not just the explicit `abort()` call.
+    buf: Zeroizing<Vec<u8>>,
     next_max: usize,
     finished: bool,
 }
@@ -101,7 +104,7 @@ impl<W: Write> StreamEncryptor<W> {
             cipher,
             nonce_prefix,
             segment: 0,
-            buf: Vec::with_capacity(MIDDLE_PT_MAX),
+            buf: Zeroizing::new(Vec::with_capacity(MIDDLE_PT_MAX)),
             next_max: FIRST_PT_MAX,
             finished: false,
         })
@@ -109,9 +112,13 @@ impl<W: Write> StreamEncryptor<W> {
 
     fn flush_segment(&mut self, last: bool) -> Result<()> {
         let nonce = build_nonce(&self.nonce_prefix, self.segment, last);
-        let mut block = std::mem::take(&mut self.buf);
+        // `buf` is `Zeroizing`, so the staged plaintext is wiped on every
+        // abandonment path (error unwinding, dropped writer) as well as via
+        // the explicit `abort()` call.
+        let mut block =
+            std::mem::replace(&mut self.buf, Zeroizing::new(Vec::with_capacity(MIDDLE_PT_MAX)));
         self.cipher
-            .encrypt_in_place(Nonce::from_slice(&nonce), b"", &mut block)
+            .encrypt_in_place(Nonce::from_slice(&nonce), b"", &mut *block)
             .map_err(|e| Error::crypto(format!("AES-GCM encrypt failed: {}", e)))?;
         self.inner.write_all(&block)?;
         // u32 segment counter @ 1 MiB/segment => ~4 PiB stream before overflow.

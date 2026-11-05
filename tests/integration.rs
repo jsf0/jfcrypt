@@ -270,6 +270,27 @@ fn encrypting_writer_dropped_without_finish_does_not_authenticate() {
     );
 }
 
+#[test]
+fn stream_encryptor_dropped_mid_buffer_does_not_authenticate() {
+    // Direct users of the pub `crypto::StreamEncryptor` must get the same
+    // guarantee as `EncryptingWriter`: dropping mid-buffer leaves the
+    // stream unterminated (and the Zeroizing staging buffer wipes the
+    // buffered plaintext).
+    use jfcrypt::crypto::StreamEncryptor;
+    let k = rand_key();
+    let mut ct = Vec::new();
+    {
+        let mut se = StreamEncryptor::new(&mut ct, &k).unwrap();
+        se.write_all(b"dropped mid-buffer").unwrap();
+    }
+    let mut ks2 = key_from_raw_bytes(k);
+    let mut out = Vec::new();
+    assert!(
+        decrypt(&mut out, Cursor::new(&ct), &mut ks2).is_err(),
+        "abandoned raw stream must not decrypt"
+    );
+}
+
 /// Yields some bytes, then fails — simulates a source I/O error mid-encrypt.
 struct FailingReader {
     good: Vec<u8>,

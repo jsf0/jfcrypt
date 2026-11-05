@@ -23,6 +23,10 @@ use jfcrypt::{
 
 const SEALED_EXT: &str = ".jfc";
 const PASSPHRASE_ENV_VAR: &str = "JFCRYPT_PASSPHRASE";
+/// Upper bound on passphrase length accepted from `--pass-fd` (or any
+/// source). Real passphrases are far shorter; the cap bounds memory use
+/// when a descriptor is accidentally pointed at a large non-newline file.
+const MAX_PASSPHRASE_LEN: usize = 64 * 1024;
 
 fn main() -> ExitCode {
     // Prevent core dumps that could leak passphrase/key material.
@@ -247,10 +251,7 @@ fn open_io(
 ) -> Result<(In, Out, Option<String>), Box<dyn std::error::Error>> {
     if input_file.is_none() {
         if let Some(path) = output_file {
-            let f = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(path)
+            let f = create_output_file(path, encrypting)
                 .map_err(|e| format!("failed to create output file: {}", e))?;
             return Ok((In::Stdin, Out::File(f), Some(path.to_string())));
         }
@@ -272,12 +273,44 @@ fn open_io(
         )
         .into());
     };
-    let dst = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&out_path)
+    let dst = create_output_file(&out_path, encrypting)
         .map_err(|e| format!("failed to create output file: {}", e))?;
     Ok((In::File(src), Out::File(dst), Some(out_path)))
+}
+
+/// Create the output file with `create_new` semantics (never clobber an
+/// existing file, never write through a symlink). Decrypting produces
+/// *plaintext*, so those outputs are created owner-only (mode 0600 on
+/// Unix); ciphertext outputs follow the process umask like any ordinary
+/// file.
+fn create_output_file(path: &str, encrypting: bool) -> std::io::Result<std::fs::File> {
+    if !encrypting {
+        return create_file_mode(path, 0o600);
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+}
+
+/// Open a new file with an explicit permission mode (Unix only; the mode
+/// is ignored elsewhere). Companion to [`write_file_mode`].
+#[cfg(unix)]
+fn create_file_mode(path: &str, mode: u32) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .open(path)
+}
+
+#[cfg(not(unix))]
+fn create_file_mode(path: &str, _mode: u32) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
 }
 
 /// Remove the output file of a failed encrypt/decrypt. We created it with
@@ -639,6 +672,16 @@ fn read_passphrase_from_fd(fd: i32) -> Result<Vec<u8>, Box<dyn std::error::Error
                 if byte[0] == b'\n' {
                     break;
                 }
+                // Cap the read so a misdirected descriptor pointing at a
+                // large file without newlines can't grow `pass` unboundedly.
+                if pass.len() >= MAX_PASSPHRASE_LEN {
+                    pass.zeroize();
+                    return Err(format!(
+                        "passphrase from fd {} exceeds maximum length of {} bytes",
+                        fd, MAX_PASSPHRASE_LEN
+                    )
+                    .into());
+                }
                 pass.push(byte[0]);
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -659,6 +702,9 @@ fn get_passphrase(
     passphrase_fd: Option<i32>,
 ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     if let Some(fd) = passphrase_fd {
+        // The fd takes priority; scrub any env-provided passphrase so it
+        // doesn't linger in /proc/PID/environ for the rest of the run.
+        let _ = std::env::remove_var(PASSPHRASE_ENV_VAR);
         return read_passphrase_from_fd(fd);
     }
     if let Ok(env_val) = std::env::var(PASSPHRASE_ENV_VAR) {
@@ -679,6 +725,9 @@ fn get_passphrase_with_confirm(
     passphrase_fd: Option<i32>,
 ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     if let Some(fd) = passphrase_fd {
+        // The fd takes priority; scrub any env-provided passphrase so it
+        // doesn't linger in /proc/PID/environ for the rest of the run.
+        let _ = std::env::remove_var(PASSPHRASE_ENV_VAR);
         return read_passphrase_from_fd(fd);
     }
     if let Ok(env_val) = std::env::var(PASSPHRASE_ENV_VAR) {
@@ -1096,6 +1145,12 @@ re-ordering are detected.
 .IP \(bu 2
 jfcrypt warns (on stderr) when a keyfile or private key file is group- or
 world-accessible; keep secret key material at mode 600.
+.IP \(bu 2
+Decrypted output files are created with mode 0600 (owner-only) on Unix;
+ciphertext outputs follow the process umask.
+.IP \(bu 2
+Passphrases read from a file descriptor are capped at 64 KiB; longer input
+is rejected.
 .IP \(bu 2
 The file header carries a format version, pinned to the set of versions
 this build understands; files claiming an unknown version are refused

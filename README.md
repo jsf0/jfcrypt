@@ -275,6 +275,8 @@ let (seed, pub_key) = generate_key_pair()?;
 - Always verify the public key fingerprint before encrypting
 - Public key files are not signed -- an attacker with filesystem access can substitute their own
 - Use `--pass-fd=N` instead of `JFCRYPT_PASSPHRASE` to avoid passphrase leakage to shell history
+- Passphrases read from a file descriptor are capped at 64 KiB; longer input is rejected
+- Decrypted output files are created with mode `600` (owner-only) on Unix; ciphertext outputs follow the process umask
 - jfcrypt warns on stderr when a keyfile or private key file is group/world-accessible; keep secret key material at mode `600`
 - Consider disabling swap or using encrypted swap when handling sensitive data
 - File size is not hidden -- ciphertext length reveals plaintext length to within 16 bytes

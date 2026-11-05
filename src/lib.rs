@@ -1,8 +1,8 @@
 //! # jfcrypt — streaming authenticated encryption (Rust port)
 //!
 //! Byte-for-byte compatible with the Go `jfcrypt` library and CLI at
-//! <https://github.com/jsf0/jfcrypt>. See `SPEC.md` in the repo for the
-//! file-format specification.
+//! <https://github.com/jsf0/jfcrypt>. The file-format specification is
+//! documented in the README ("Header Format" section).
 //!
 //! ## Quick example
 //!
