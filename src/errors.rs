@@ -28,6 +28,13 @@ pub enum Error {
     InvalidPrivateKey(String),
     #[error("jfcrypt: key encapsulation failed{}", fmt_msg(.0))]
     KemFailed(String),
+    /// A user-supplied fingerprint pin could not be parsed (fail closed).
+    #[error("jfcrypt: malformed fingerprint{}: expected 32 hex digits (16 bytes), optional ':' separators; e.g. the 'Fingerprint:' value printed by --keygen", fmt_msg(.0))]
+    MalformedFingerprint(String),
+    /// The loaded key's fingerprint does not match the pinned expectation;
+    /// no ciphertext may be produced for it.
+    #[error("jfcrypt: fingerprint mismatch: expected {}, got {} -- refusing to encrypt", .expected, .actual)]
+    FingerprintMismatch { expected: String, actual: String },
     /// Cryptographic operation failed (e.g. Argon2 hashing). For genuinely
     /// fallible crypto errors that don't fit another variant.
     #[error("jfcrypt: crypto error{}", fmt_msg(.0))]
@@ -77,6 +84,9 @@ impl Error {
     }
     pub fn kem_failed<S: Into<String>>(msg: S) -> Self {
         Error::KemFailed(msg.into())
+    }
+    pub fn malformed_fingerprint<S: Into<String>>(msg: S) -> Self {
+        Error::MalformedFingerprint(msg.into())
     }
     pub fn crypto<S: Into<String>>(msg: S) -> Self {
         Error::Crypto(msg.into())

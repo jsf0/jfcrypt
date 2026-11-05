@@ -89,6 +89,74 @@ impl KeySource {
     }
 }
 
+// --- Fingerprint pinning ---------------------------------------------------
+
+/// Fingerprint length in bytes: the SHA-256 truncation used for key and
+/// parameter display and for `--pubkey-fingerprint` pinning (128 bits).
+pub const FINGERPRINT_BYTES: usize = 16;
+
+/// The canonical 128-bit SHA-256 fingerprint of `data`, lowercase hex,
+/// colon-separated (e.g. `35:70:c6:e0:...`). This is the value printed by
+/// `--keygen` and accepted by `--pubkey-fingerprint`.
+pub fn fingerprint(data: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    let digest = hasher.finalize();
+    digest[..FINGERPRINT_BYTES]
+        .iter()
+        .map(|b| format!("{:02x}", b))
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
+/// Normalize a user-supplied fingerprint for comparison with
+/// [`fingerprint`] output: strip `:` separators and ASCII whitespace,
+/// lowercase, then require exactly 32 hex digits. Fail closed on anything
+/// else -- a malformed pin must never be silently accepted.
+pub fn normalize_fingerprint(s: &str) -> Result<String> {
+    let cleaned: String = s
+        .chars()
+        .filter(|c| *c != ':' && !c.is_ascii_whitespace())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if cleaned.len() != 2 * FINGERPRINT_BYTES || !cleaned.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(Error::malformed_fingerprint(format!(
+            "{:?}: expected 32 hex digits ({} bytes), optional ':' separators",
+            s, FINGERPRINT_BYTES
+        )));
+    }
+    Ok(cleaned)
+}
+
+/// Verify that `data`'s [`fingerprint`] equals the pinned value.
+/// Colon/case-insensitive input; hard error (never Ok) on a mismatch or a
+/// malformed pin. Callers must run this BEFORE using `data` as key material:
+/// a substituted key file then becomes a construction-time failure instead
+/// of silent encryption to the attacker's key.
+pub fn verify_fingerprint(data: &[u8], pinned: &str) -> Result<()> {
+    let expected = normalize_fingerprint(pinned)?;
+    let actual = fingerprint(data).replace(':', "");
+    if expected != actual {
+        return Err(Error::FingerprintMismatch { expected, actual });
+    }
+    Ok(())
+}
+
+impl KeySource {
+    /// Build an X-Wing public-key key source with the key's fingerprint
+    /// pinned: construction fails (no usable key source is returned) if
+    /// the key's fingerprint does not match `pinned_fingerprint`. The
+    /// library equivalent of the CLI's `--pubkey-fingerprint`.
+    pub fn from_xwing_public_key_pinned(
+        pub_bytes: &[u8],
+        pinned_fingerprint: &str,
+    ) -> Result<Self> {
+        verify_fingerprint(pub_bytes, pinned_fingerprint)?;
+        KeySource::from_xwing_public_key(pub_bytes)
+    }
+}
+
 // --- Backward-compatible free function wrappers ---------------------------
 
 pub fn key_from_passphrase(passphrase: &[u8]) -> KeySource {
@@ -394,4 +462,92 @@ fn decrypt_xwing(privk: &XWingPrivateKey, params: &KdfParams) -> Result<Zeroizin
         .decode(&params.kem_ciphertext)
         .map_err(|e| Error::kem_failed(format!("invalid KEM ciphertext: {}", e)))?;
     xwing::decapsulate(&ct, &privk.seed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fingerprint_known_vector() {
+        // SHA-256("") = e3b0c442...7852b855; fingerprint is the first
+        // 16 bytes, colon-separated lowercase hex.
+        assert_eq!(
+            fingerprint(&[]),
+            "e3:b0:c4:42:98:fc:1c:14:9a:fb:f4:c8:99:6f:b9:24"
+        );
+    }
+
+    #[test]
+    fn fingerprint_is_16_bytes_lowercase_colon_hex() {
+        let fp = fingerprint(&[0u8; 1216]);
+        let parts: Vec<&str> = fp.split(':').collect();
+        assert_eq!(parts.len(), FINGERPRINT_BYTES);
+        assert!(parts.iter().all(|p| p.len() == 2
+            && p.chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())));
+    }
+
+    #[test]
+    fn normalize_accepts_flexible_forms() {
+        let canonical = "e3b0c44298fc1c149afbf4c8996fb924";
+        assert_eq!(normalize_fingerprint(canonical).unwrap(), canonical);
+        assert_eq!(
+            normalize_fingerprint("E3:B0:C4:42:98:FC:1C:14:9A:FB:F4:C8:99:6F:B9:24").unwrap(),
+            canonical
+        );
+        assert_eq!(
+            normalize_fingerprint(" E3 b0 c4 42 98 fc 1c 14 9a fb f4 c8 99 6f b9 24 ").unwrap(),
+            canonical
+        );
+    }
+
+    #[test]
+    fn normalize_fails_closed() {
+        for bad in [
+            "",
+            "zz:00",
+            "abcd",
+            "e3b0c44298fc1c149afbf4c8996fb92400",
+            "e3b0c44298fc1c149afbf4c8996fb92g",
+        ] {
+            assert!(
+                normalize_fingerprint(bad).is_err(),
+                "{bad:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn verify_fingerprint_roundtrip_and_mismatch() {
+        let data = b"some key material";
+        let fp = fingerprint(data);
+        assert!(verify_fingerprint(data, &fp).is_ok());
+        assert!(verify_fingerprint(data, &fp.replace(':', "")).is_ok());
+        // Flip the first hex digit.
+        let mut wrong = fp.replace(':', "");
+        wrong.replace_range(0..1, if wrong.starts_with('a') { "b" } else { "a" });
+        assert!(verify_fingerprint(data, &wrong).is_err());
+        // Malformed pin never verifies, even against the right key.
+        assert!(verify_fingerprint(data, "not-a-fingerprint").is_err());
+    }
+
+    #[test]
+    fn pinned_constructor_gates_key_source_construction() {
+        let (sk, pk) = crate::xwing::generate_key_pair().unwrap();
+        let fp = fingerprint(&pk);
+
+        // Correct pin -> usable key source that can actually encrypt.
+        let mut ks = KeySource::from_xwing_public_key_pinned(&pk, &fp).unwrap();
+        let opts = crate::Options::default();
+        assert!(ks.encrypt_key(&opts).is_ok());
+
+        // Wrong pin -> construction fails, no key source escapes.
+        let mut wrong = fp.replace(':', "");
+        wrong.replace_range(0..1, if wrong.starts_with('a') { "b" } else { "a" });
+        assert!(KeySource::from_xwing_public_key_pinned(&pk, &wrong).is_err());
+        // Malformed pin -> fails closed.
+        assert!(KeySource::from_xwing_public_key_pinned(&pk, "abc").is_err());
+        let _ = sk; // silence unused var in non-encrypt assertions
+    }
 }

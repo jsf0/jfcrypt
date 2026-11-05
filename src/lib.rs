@@ -37,8 +37,9 @@ pub use encrypt::{encrypt, EncryptingWriter};
 pub use errors::{Error, Result};
 pub use header::{parse_header, write_header, Format, Header, KdfParams};
 pub use keysource::{
-    key_from_keyfile, key_from_passphrase, key_from_raw_bytes, key_from_xwing_private_key,
-    key_from_xwing_public_key, KeySource,
+    fingerprint, key_from_keyfile, key_from_passphrase, key_from_raw_bytes,
+    key_from_xwing_private_key, key_from_xwing_public_key, normalize_fingerprint,
+    verify_fingerprint, KeySource, FINGERPRINT_BYTES,
 };
 pub use verify::{verify_file, verify_serial, VerifyReport};
 pub use xwing::{

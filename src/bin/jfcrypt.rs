@@ -12,11 +12,10 @@ use std::process::ExitCode;
 
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
-use sha2::{Digest, Sha256};
 use zeroize::Zeroize;
 
 use jfcrypt::{
-    decrypt, encrypt, generate_key_pair, parse_header, verify_file, verify_serial,
+    decrypt, encrypt, fingerprint, generate_key_pair, parse_header, verify_file, verify_serial,
     EncryptingWriter, Format, KeySource, Options, DEFAULT_ARGON2_MEMORY, DEFAULT_ARGON2_THREADS,
     DEFAULT_ARGON2_TIME, MAX_ARGON2_MEMORY_KIB, MAX_ARGON2_TIME, VERSION, XWING_PRIVATE_KEY_LEN,
 };
@@ -368,38 +367,31 @@ fn do_encrypt<R: Read, W: Write>(
             .decode(s.trim())
             .map_err(|e| format!("failed to decode public key: {}", e))?;
         // Fingerprint pinning: if the user supplied an expected fingerprint,
-        // verify it against the decoded key BEFORE any encryption happens.
-        // This closes the "swapped key file" gap -- a --pubkey file is not
-        // itself authenticated, but a pinned fingerprint turns key
-        // substitution into a hard failure.
-        if let Some(pinned) = &co.pubkey_fingerprint {
-            let expected = normalize_fingerprint(pinned)?;
-            let actual = short_fingerprint(&decoded).replace(':', "");
-            if actual != expected {
-                return Err(format!(
-                    "public key fingerprint mismatch: expected {}, got {} -- refusing to encrypt",
-                    expected, actual
-                )
-                .into());
-            }
+        // construct the key source via the pinned constructor -- it fails
+        // (before any encryption happens) if the decoded key's fingerprint
+        // doesn't match. This closes the "swapped key file" gap -- a
+        // --pubkey file is not itself authenticated, but a pinned
+        // fingerprint turns key substitution into a hard failure.
+        let mut ks = if let Some(pinned) = &co.pubkey_fingerprint {
+            let ks = KeySource::from_xwing_public_key_pinned(&decoded, pinned)?;
             eprintln!(
                 "Public key fingerprint matches pinned value: {}",
-                short_fingerprint(&decoded)
+                fingerprint(&decoded)
             );
-        }
-        // X-Wing is the default for new encryptions; both old hybrid and
-        // X-Wing use 1216-byte public keys but with different byte order.
-        let mut ks = KeySource::from_xwing_public_key(&decoded)?;
+            ks
+        } else {
+            KeySource::from_xwing_public_key(&decoded)?
+        };
         encrypt(&mut dst, &mut src, &mut ks, Some(opts))?;
         if co.pubkey_fingerprint.is_some() {
             eprintln!(
                 "Encrypted to pinned public key with fingerprint: {}",
-                short_fingerprint(&decoded)
+                fingerprint(&decoded)
             );
         } else {
             eprintln!(
                 "Encrypted to public key with fingerprint: {}",
-                short_fingerprint(&decoded)
+                fingerprint(&decoded)
             );
             eprintln!("Verify this fingerprint matches the intended recipient.");
         }
@@ -538,12 +530,12 @@ fn run_info(input_file: Option<&str>) -> Result<(), Box<dyn std::error::Error>> 
     match header.kdf.algorithm.as_str() {
         "x-wing" => {
             if let Ok(ct) = B64.decode(header.kdf.kem_ciphertext.as_bytes()) {
-                println!("KEM ciphertext fingerprint: {}", short_fingerprint(&ct));
+                println!("KEM ciphertext fingerprint: {}", fingerprint(&ct));
             }
         }
         "argon2id" => {
             if let Ok(salt) = B64.decode(header.kdf.salt.as_bytes()) {
-                println!("Salt fingerprint: {}", short_fingerprint(&salt));
+                println!("Salt fingerprint: {}", fingerprint(&salt));
             }
         }
         _ => {}
@@ -641,7 +633,7 @@ fn run_keygen(
     } else {
         eprintln!("Private key: {} (passphrase-encrypted)", priv_path);
     }
-    eprintln!("Fingerprint: {}", short_fingerprint(&pub_bytes));
+    eprintln!("Fingerprint: {}", fingerprint(&pub_bytes));
     Ok(())
 }
 
@@ -836,40 +828,6 @@ fn auto_argon2_memory_kib() -> u32 {
     let quarter = available_kib / 4;
     let clamped = quarter.clamp(262_144u64, 1_048_576u64);
     clamped as u32
-}
-
-fn short_fingerprint(data: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(data);
-    let digest = hasher.finalize();
-    let bytes = &digest[..16];
-    bytes
-        .iter()
-        .map(|b| format!("{:02x}", b))
-        .collect::<Vec<_>>()
-        .join(":")
-}
-
-/// Normalize a user-supplied fingerprint for comparison with
-/// [`short_fingerprint`] output: strip `:` separators and ASCII whitespace,
-/// lowercase, then require exactly 32 hex digits (16 bytes, the SHA-256
-/// truncation used for fingerprints). Fail closed on anything else --
-/// a malformed pin must never be silently accepted.
-fn normalize_fingerprint(s: &str) -> Result<String, Box<dyn std::error::Error>> {
-    let cleaned: String = s
-        .chars()
-        .filter(|c| *c != ':' && !c.is_ascii_whitespace())
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
-    if cleaned.len() != 32 || !cleaned.chars().all(|c| c.is_ascii_hexdigit()) {
-        return Err(format!(
-            "malformed fingerprint {:?}: expected 32 hex digits (16 bytes), \
-             optional ':' separators; e.g. the 'Fingerprint:' value printed by --keygen",
-            s
-        )
-        .into());
-    }
-    Ok(cleaned)
 }
 
 fn trim_ascii(b: &[u8]) -> &[u8] {

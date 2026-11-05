@@ -232,6 +232,28 @@ let ks = KeySource::from_xwing_public_key(&pub_bytes)?;
 let ks = KeySource::from_xwing_private_key(&seed)?;
 ```
 
+#### Fingerprint pinning (key substitution defense)
+
+Public key files are bare key material. Pin the expected fingerprint so a
+substituted key file becomes a construction-time failure instead of silent
+encryption to the attacker's key:
+
+```rust
+use jfcrypt::{KeySource, fingerprint};
+
+let pub_bytes = std::fs::read("backup.pub")?;
+// The fingerprint is the 'Fingerprint:' value --keygen prints.
+let pinned = "55:2a:b4:b0:11:1b:29:08:f0:dd:3b:2f:a5:2c:02:2e";
+
+// Fails (FingerprintMismatch) if backup.pub was swapped for another key.
+let mut ks = KeySource::from_xwing_public_key_pinned(&pub_bytes, pinned)?;
+
+// Lower-level pieces, if you need them:
+//   fingerprint(&data)          -> canonical colon-hex String
+//   normalize_fingerprint(&s)  -> parsed pin or MalformedFingerprint (fail closed)
+//   verify_fingerprint(&data, &pin) -> () or FingerprintMismatch
+```
+
 ### Streaming
 
 ```rust
