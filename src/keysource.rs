@@ -121,10 +121,7 @@ pub fn normalize_fingerprint(s: &str) -> Result<String> {
         .map(|c| c.to_ascii_lowercase())
         .collect();
     if cleaned.len() != 2 * FINGERPRINT_BYTES || !cleaned.chars().all(|c| c.is_ascii_hexdigit()) {
-        return Err(Error::malformed_fingerprint(format!(
-            "{:?}: expected 32 hex digits ({} bytes), optional ':' separators",
-            s, FINGERPRINT_BYTES
-        )));
+        return Err(Error::malformed_fingerprint(format!("{:?}", s)));
     }
     Ok(cleaned)
 }
