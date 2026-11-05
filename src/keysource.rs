@@ -285,7 +285,19 @@ fn load_keyfile(path: &Path) -> Result<KeyfileKey> {
             .map_err(|e| Error::invalid_key(format!("failed to read keyfile: {}", e)))?,
     );
 
-    // Trim ASCII whitespace (space, \t, \n, \r, \v, \f) like Go's bytes.TrimSpace.
+    // A file of exactly 32 bytes is a raw key: use it as-is. Raw keys are
+    // arbitrary binary, so they may legitimately begin or end with a byte
+    // that happens to be ASCII whitespace — trimming here would silently
+    // reject ~5% of urandom-generated keyfiles with a misleading error.
+    let mut raw_key = [0u8; 32];
+    if data.len() == 32 {
+        raw_key.copy_from_slice(&data);
+        return Ok(KeyfileKey { key: raw_key });
+    }
+
+    // Otherwise trim ASCII whitespace (space, \t, \n, \r, \v, \f) like
+    // Go's bytes.TrimSpace, accepting 44-char base64 keys written with a
+    // trailing newline, and raw keys stored with surrounding newlines.
     let trimmed: &[u8] = match (
         data.iter().position(|b| !b.is_ascii_whitespace()),
         data.iter().rposition(|b| !b.is_ascii_whitespace()),
@@ -294,7 +306,6 @@ fn load_keyfile(path: &Path) -> Result<KeyfileKey> {
         _ => &[],
     };
 
-    let mut raw_key = [0u8; 32];
     if trimmed.len() == 44 {
         match B64.decode(trimmed) {
             Ok(decoded) if decoded.len() == 32 => {

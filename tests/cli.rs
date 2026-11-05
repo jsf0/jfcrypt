@@ -89,11 +89,7 @@ fn pass_fd_overlong_rejected_and_no_partial_output() {
     // 200 KiB with no trailing newline: far past the 64 KiB cap. The child
     // exits as soon as the cap is hit, so a broken pipe while writing the
     // rest is expected and ignored.
-    let _ = child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(&vec![b'a'; 200_000]);
+    let _ = child.stdin.take().unwrap().write_all(&vec![b'a'; 200_000]);
     let out = child.wait_with_output().unwrap();
     assert!(!out.status.success(), "200 KiB passphrase must be rejected");
     let err = String::from_utf8_lossy(&out.stderr);
@@ -136,10 +132,7 @@ fn pass_fd_cap_boundary_roundtrip() {
         "decrypt with boundary-length passphrase failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    assert_eq!(
-        std::fs::read(dir.join("cap.out")).unwrap(),
-        b"boundary\n"
-    );
+    assert_eq!(std::fs::read(dir.join("cap.out")).unwrap(), b"boundary\n");
 }
 
 #[test]

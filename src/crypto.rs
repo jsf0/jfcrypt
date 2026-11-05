@@ -115,8 +115,10 @@ impl<W: Write> StreamEncryptor<W> {
         // `buf` is `Zeroizing`, so the staged plaintext is wiped on every
         // abandonment path (error unwinding, dropped writer) as well as via
         // the explicit `abort()` call.
-        let mut block =
-            std::mem::replace(&mut self.buf, Zeroizing::new(Vec::with_capacity(MIDDLE_PT_MAX)));
+        let mut block = std::mem::replace(
+            &mut self.buf,
+            Zeroizing::new(Vec::with_capacity(MIDDLE_PT_MAX)),
+        );
         self.cipher
             .encrypt_in_place(Nonce::from_slice(&nonce), b"", &mut *block)
             .map_err(|e| Error::crypto(format!("AES-GCM encrypt failed: {}", e)))?;

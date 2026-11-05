@@ -704,7 +704,7 @@ fn get_passphrase(
     if let Some(fd) = passphrase_fd {
         // The fd takes priority; scrub any env-provided passphrase so it
         // doesn't linger in /proc/PID/environ for the rest of the run.
-        let _ = std::env::remove_var(PASSPHRASE_ENV_VAR);
+        std::env::remove_var(PASSPHRASE_ENV_VAR);
         return read_passphrase_from_fd(fd);
     }
     if let Ok(env_val) = std::env::var(PASSPHRASE_ENV_VAR) {
@@ -727,7 +727,7 @@ fn get_passphrase_with_confirm(
     if let Some(fd) = passphrase_fd {
         // The fd takes priority; scrub any env-provided passphrase so it
         // doesn't linger in /proc/PID/environ for the rest of the run.
-        let _ = std::env::remove_var(PASSPHRASE_ENV_VAR);
+        std::env::remove_var(PASSPHRASE_ENV_VAR);
         return read_passphrase_from_fd(fd);
     }
     if let Ok(env_val) = std::env::var(PASSPHRASE_ENV_VAR) {

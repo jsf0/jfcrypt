@@ -122,6 +122,36 @@ fn keyfile_base64() {
 }
 
 #[test]
+fn keyfile_raw_whitespace_boundary_bytes_load() {
+    // Regression: a raw 32-byte key whose first or last byte is an ASCII
+    // whitespace byte used to be trimmed away, making ~5% of urandom-
+    // generated keyfiles unloadable with a misleading length error.
+    for &boundary in &[b'\n', b' ', b'\t', b'\r', 0x0b, 0x0c] {
+        for position in [0usize, 31] {
+            let mut k = [0x42u8; 32];
+            k[position] = boundary;
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("boundary.key");
+            std::fs::write(&path, k).unwrap();
+            let mut ks = key_from_keyfile(&path).unwrap();
+            let mut ct = Vec::new();
+            encrypt(
+                &mut ct,
+                Cursor::new(b"boundary keyfile" as &[u8]),
+                &mut ks,
+                None,
+            )
+            .unwrap();
+            // The same file must also decrypt (same bytes, same key).
+            let mut ks2 = key_from_keyfile(&path).unwrap();
+            let mut out = Vec::new();
+            decrypt(&mut out, Cursor::new(&ct), &mut ks2).unwrap();
+            assert_eq!(out, b"boundary keyfile");
+        }
+    }
+}
+
+#[test]
 fn large_file() {
     let k = rand_key();
     let mut pt = vec![0u8; 5 * 1024 * 1024];
@@ -543,7 +573,8 @@ fn unknown_version_header_rejected() {
 "#;
     assert!(parse_header(&mut Cursor::new(ok)).is_ok());
 
-    let future = br#"{"version":"2.0.0","algorithm":"AES256-GCM-HKDF-1MB","kdf":{"algorithm":"none"}}
+    let future =
+        br#"{"version":"2.0.0","algorithm":"AES256-GCM-HKDF-1MB","kdf":{"algorithm":"none"}}
 "#;
     let err = parse_header(&mut Cursor::new(future)).unwrap_err();
     assert!(
