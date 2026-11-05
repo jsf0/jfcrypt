@@ -198,3 +198,158 @@ fn explicit_output_decrypted_output_is_owner_only() {
         "decrypted plaintext must be mode 600"
     );
 }
+
+// --- --pubkey-fingerprint pinning -------------------------------------------
+
+/// Generate an unencrypted keypair `name` in `dir`; returns its fingerprint
+/// as printed by --keygen (lowercase, colon-separated).
+fn keygen(dir: &Path, name: &str) -> String {
+    let out = jfcrypt(dir, &["--keygen", "--no-passphrase", name])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "keygen failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let line = stderr
+        .lines()
+        .find(|l| l.starts_with("Fingerprint: "))
+        .expect("keygen output missing Fingerprint line");
+    line["Fingerprint: ".len()..].trim().to_string()
+}
+
+/// A wrong but well-formed fingerprint: flip the first hex digit.
+fn wrong_fingerprint(fp: &str) -> String {
+    let first = fp.chars().next().unwrap();
+    let alt = if first == 'a' { 'b' } else { 'a' };
+    format!("{}{}", alt, &fp[1..])
+}
+
+#[test]
+fn fingerprint_pin_correct_allows_encrypt_and_decrypt() {
+    let (_tmp, dir) = temp();
+    let fp = keygen(&dir, "pin");
+    std::fs::write(dir.join("data.txt"), b"pin test payload\n").unwrap();
+    // Correct pin, colon-separated as printed by --keygen.
+    let st = jfcrypt(
+        &dir,
+        &[
+            "-e",
+            "--pubkey=pin.pub",
+            &format!("--pubkey-fingerprint={}", fp),
+            "data.txt",
+        ],
+    )
+    .status()
+    .unwrap();
+    assert!(st.success(), "encrypt with correct pin failed");
+    assert!(dir.join("data.txt.jfc").exists());
+
+    // Pin also accepts uppercase and colon-free forms.
+    std::fs::remove_file(dir.join("data.txt.jfc")).unwrap();
+    let compact = fp.replace(':', "").to_uppercase();
+    let st = jfcrypt(
+        &dir,
+        &[
+            "-e",
+            "--pubkey=pin.pub",
+            &format!("--pubkey-fingerprint={}", compact),
+            "data.txt",
+        ],
+    )
+    .status()
+    .unwrap();
+    assert!(st.success(), "encrypt with uppercase colon-free pin failed");
+    assert!(dir.join("data.txt.jfc").exists());
+
+    // Round-trip with the (unencrypted) private key.
+    std::fs::remove_file(dir.join("data.txt")).unwrap();
+    let st = jfcrypt(&dir, &["-d", "--privkey=pin.key", "data.txt.jfc"])
+        .status()
+        .unwrap();
+    assert!(st.success(), "decrypt failed");
+    assert_eq!(
+        std::fs::read(dir.join("data.txt")).unwrap(),
+        b"pin test payload\n"
+    );
+}
+
+#[test]
+fn fingerprint_pin_mismatch_aborts_with_no_output() {
+    let (_tmp, dir) = temp();
+    let fp = keygen(&dir, "swap");
+    std::fs::write(dir.join("data.txt"), b"must not leak\n").unwrap();
+    let out = jfcrypt(
+        &dir,
+        &[
+            "-e",
+            "--pubkey=swap.pub",
+            &format!("--pubkey-fingerprint={}", wrong_fingerprint(&fp)),
+            "data.txt",
+        ],
+    )
+    .output()
+    .unwrap();
+    assert!(!out.status.success(), "mismatched pin must abort");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("fingerprint mismatch"),
+        "unexpected stderr: {}",
+        stderr
+    );
+    assert!(
+        !dir.join("data.txt.jfc").exists(),
+        "no ciphertext may be produced on fingerprint mismatch"
+    );
+}
+
+#[test]
+fn fingerprint_pin_malformed_rejected() {
+    let (_tmp, dir) = temp();
+    keygen(&dir, "bad");
+    std::fs::write(dir.join("data.txt"), b"x\n").unwrap();
+    for bad in ["zz:00", "abcd", "0123456789abcdef0123456789abcdef0"] {
+        let out = jfcrypt(
+            &dir,
+            &[
+                "-e",
+                "--pubkey=bad.pub",
+                &format!("--pubkey-fingerprint={}", bad),
+                "data.txt",
+            ],
+        )
+        .output()
+        .unwrap();
+        assert!(
+            !out.status.success(),
+            "malformed pin {:?} must be rejected",
+            bad
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("malformed fingerprint"),
+            "unexpected stderr for {:?}: {}",
+            bad,
+            stderr
+        );
+    }
+    assert!(!dir.join("data.txt.jfc").exists());
+}
+
+#[test]
+fn fingerprint_pin_requires_pubkey() {
+    let (_tmp, dir) = temp();
+    std::fs::write(dir.join("data.txt"), b"x\n").unwrap();
+    let out = jfcrypt(&dir, &["-e", "--pubkey-fingerprint=ab", "data.txt"])
+        .env("JFCRYPT_PASSPHRASE", PASS)
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "--pubkey-fingerprint without --pubkey must be rejected"
+    );
+    assert!(String::from_utf8_lossy(&out.stderr).contains("requires --pubkey"));
+    assert!(!dir.join("data.txt.jfc").exists());
+}

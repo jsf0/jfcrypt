@@ -58,6 +58,7 @@ struct CliOpts {
     iterations: Option<u32>,
     keyfile: Option<String>,
     pubkey_file: Option<String>,
+    pubkey_fingerprint: Option<String>,
     privkey_file: Option<String>,
     no_passphrase: bool,
     passphrase_fd: Option<i32>,
@@ -111,6 +112,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             co.keyfile = Some(v.to_string());
         } else if let Some(v) = arg.strip_prefix("--pubkey=") {
             co.pubkey_file = Some(v.to_string());
+        } else if let Some(v) = arg.strip_prefix("--pubkey-fingerprint=") {
+            co.pubkey_fingerprint = Some(v.to_string());
         } else if let Some(v) = arg.strip_prefix("--privkey=") {
             co.privkey_file = Some(v.to_string());
         } else if let Some(v) = arg.strip_prefix("--output=") {
@@ -154,6 +157,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .count();
     if key_flag_count > 1 {
         return Err("--keyfile, --pubkey, and --privkey are mutually exclusive".into());
+    }
+    if co.pubkey_fingerprint.is_some() && co.pubkey_file.is_none() {
+        return Err("--pubkey-fingerprint requires --pubkey".into());
     }
 
     match command.as_str() {
@@ -349,15 +355,42 @@ fn do_encrypt<R: Read, W: Write>(
         let decoded = B64
             .decode(s.trim())
             .map_err(|e| format!("failed to decode public key: {}", e))?;
+        // Fingerprint pinning: if the user supplied an expected fingerprint,
+        // verify it against the decoded key BEFORE any encryption happens.
+        // This closes the "swapped key file" gap -- a --pubkey file is not
+        // itself authenticated, but a pinned fingerprint turns key
+        // substitution into a hard failure.
+        if let Some(pinned) = &co.pubkey_fingerprint {
+            let expected = normalize_fingerprint(pinned)?;
+            let actual = short_fingerprint(&decoded).replace(':', "");
+            if actual != expected {
+                return Err(format!(
+                    "public key fingerprint mismatch: expected {}, got {} -- refusing to encrypt",
+                    expected, actual
+                )
+                .into());
+            }
+            eprintln!(
+                "Public key fingerprint matches pinned value: {}",
+                short_fingerprint(&decoded)
+            );
+        }
         // X-Wing is the default for new encryptions; both old hybrid and
         // X-Wing use 1216-byte public keys but with different byte order.
         let mut ks = KeySource::from_xwing_public_key(&decoded)?;
         encrypt(&mut dst, &mut src, &mut ks, Some(opts))?;
-        eprintln!(
-            "Encrypted to public key with fingerprint: {}",
-            short_fingerprint(&decoded)
-        );
-        eprintln!("Verify this fingerprint matches the intended recipient.");
+        if co.pubkey_fingerprint.is_some() {
+            eprintln!(
+                "Encrypted to pinned public key with fingerprint: {}",
+                short_fingerprint(&decoded)
+            );
+        } else {
+            eprintln!(
+                "Encrypted to public key with fingerprint: {}",
+                short_fingerprint(&decoded)
+            );
+            eprintln!("Verify this fingerprint matches the intended recipient.");
+        }
         return Ok(());
     }
     if let Some(path) = &co.keyfile {
@@ -775,6 +808,28 @@ fn short_fingerprint(data: &[u8]) -> String {
         .join(":")
 }
 
+/// Normalize a user-supplied fingerprint for comparison with
+/// [`short_fingerprint`] output: strip `:` separators and ASCII whitespace,
+/// lowercase, then require exactly 32 hex digits (16 bytes, the SHA-256
+/// truncation used for fingerprints). Fail closed on anything else --
+/// a malformed pin must never be silently accepted.
+fn normalize_fingerprint(s: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let cleaned: String = s
+        .chars()
+        .filter(|c| *c != ':' && !c.is_ascii_whitespace())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if cleaned.len() != 32 || !cleaned.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(format!(
+            "malformed fingerprint {:?}: expected 32 hex digits (16 bytes), \
+             optional ':' separators; e.g. the 'Fingerprint:' value printed by --keygen",
+            s
+        )
+        .into());
+    }
+    Ok(cleaned)
+}
+
 fn trim_ascii(b: &[u8]) -> &[u8] {
     match (
         b.iter().position(|c| !c.is_ascii_whitespace()),
@@ -807,6 +862,8 @@ OPTIONS:
     --iterations=N, -i=N      Argon2 iterations (default: 3)
     --keyfile=PATH, -k=PATH   Use a 32-byte keyfile instead of a passphrase
     --pubkey=PATH             Encrypt with a hybrid public key (from --keygen)
+    --pubkey-fingerprint=FP   Require the --pubkey key to have fingerprint FP
+                              (as printed by --keygen); mismatch aborts
     --privkey=PATH            Decrypt with a hybrid private key (from --keygen)
     --output=PATH, -o=PATH    Output file (overrides auto-naming)
     --no-passphrase           Skip passphrase encryption of private key (--keygen only)
@@ -849,6 +906,9 @@ EXAMPLES:
     # Encrypt with public key (no passphrase needed)
     jfcrypt -e --pubkey=jfcrypt.pub backup.tar
 
+    # Encrypt with public key, pinning its fingerprint (from --keygen output)
+    jfcrypt -e --pubkey=backup.pub --pubkey-fingerprint=ab:cd:... backup.tar
+
     # Decrypt with private key
     jfcrypt -d --privkey=jfcrypt.key backup.tar.jfc
 
@@ -865,6 +925,8 @@ SECURITY:
     - Each segment is independently authenticated
     - Safe for files of any size (streams with constant memory)
     - Always verify the public key fingerprint out-of-band before encrypting
+    - --pubkey-fingerprint pins the expected key: a substituted key file
+      aborts encryption instead of encrypting to the attacker's key
     - Public key files (.pub) are not authenticated -- verify fingerprints
 
 "#;
@@ -877,7 +939,7 @@ _jfcrypt() {
     _init_completion || return
 
     local commands="--encrypt -e --decrypt -d --info --keygen --help -h --version -v"
-    local opts="--base64 -b --armor -a --memory= -m= --iterations= -i= --keyfile= -k= --pubkey= --privkey= --output= -o= --no-passphrase --passphrase-fd= --pass-fd= --completions --man"
+    local opts="--base64 -b --armor -a --memory= -m= --iterations= -i= --keyfile= -k= --pubkey= --pubkey-fingerprint= --privkey= --output= -o= --no-passphrase --passphrase-fd= --pass-fd= --completions --man"
 
     case "$prev" in
         --completions)
@@ -887,7 +949,7 @@ _jfcrypt() {
     esac
 
     case "$cur" in
-        --keyfile=*|--pubkey=*|--privkey=*|--output=*|-k=*|-o=*)
+        --keyfile=*|--pubkey=*|--pubkey-fingerprint=*|--privkey=*|--output=*|-k=*|-o=*)
             local prefix="${cur%%=*}="
             local path="${cur#*=}"
             COMPREPLY=( $(compgen -f -- "$path") )
@@ -942,6 +1004,7 @@ _jfcrypt() {
         '--keyfile=[32-byte keyfile]:file:_files'
         '-k=[32-byte keyfile]:file:_files'
         '--pubkey=[Hybrid public key]:file:_files'
+        '--pubkey-fingerprint=[Required public key fingerprint (aborts on mismatch)]'
         '--privkey=[Hybrid private key]:file:_files'
         '--output=[Output file]:file:_files'
         '-o=[Output file]:file:_files'
@@ -977,6 +1040,7 @@ complete -c jfcrypt -s i -d 'Argon2 iterations' -x
 complete -c jfcrypt -l keyfile -d '32-byte keyfile' -r
 complete -c jfcrypt -s k -d '32-byte keyfile' -r
 complete -c jfcrypt -l pubkey -d 'Hybrid public key' -r
+complete -c jfcrypt -l pubkey-fingerprint -d 'Required public key fingerprint (aborts on mismatch)'
 complete -c jfcrypt -l privkey -d 'Hybrid private key' -r
 complete -c jfcrypt -l output -d 'Output file' -r
 complete -c jfcrypt -s o -d 'Output file' -r
@@ -1049,6 +1113,13 @@ Use a 32-byte keyfile instead of a passphrase.
 .BI \-\-pubkey= PATH
 Encrypt with a hybrid public key produced by
 .BR \-\-keygen .
+.TP
+.BI \-pubkey\-fingerprint= FINGERPRINT
+Require the key loaded via the \-pubkey=PATH key to have exactly this
+fingerprint (the Fingerprint value printed by \-keygen). Colons and case
+are ignored when comparing. If the key file has been substituted for another
+key, encryption aborts with an error instead of encrypting to the attacker's
+key. Requires \-pubkey.
 .TP
 .BI \-\-privkey= PATH
 Decrypt with a hybrid private key produced by

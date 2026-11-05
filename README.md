@@ -73,6 +73,7 @@ jfcrypt <command> [options] [file]
 | `-i=N` / `--iterations=N` | Argon2 iteration count | `3` |
 | `-k=PATH` / `--keyfile=PATH` | Use a 32-byte keyfile instead of a passphrase | -- |
 | `--pubkey=PATH` | Encrypt with an X-Wing public key | -- |
+| `--pubkey-fingerprint=FP` | Require the `--pubkey` key to have fingerprint `FP` (as printed by `--keygen`); a mismatch aborts before any output is written | -- |
 | `--privkey=PATH` | Decrypt with an X-Wing private key | -- |
 | `-o=PATH` / `--output=PATH` | Explicit output file | -- |
 | `--passphrase-fd=N` / `--pass-fd=N` | Read passphrase from file descriptor N | -- |
@@ -162,6 +163,14 @@ Fingerprint: 35:70:c6:e0:ba:b2:23:dd:20:6c:0c:87:ff:91:8d:22
 ```
 
 Always verify the fingerprint out-of-band before encrypting to a public key. Public key files are bare key material with no signature or authentication -- an attacker with filesystem access can substitute their own key.
+
+To make that check automatic instead of manual, pin the expected fingerprint when encrypting:
+
+```bash
+jfcrypt -e --pubkey=backup.pub --pubkey-fingerprint=35:70:c6:e0:ba:b2:23:dd:20:6c:0c:87:ff:91:8d:22 data.tar
+```
+
+If the loaded key's fingerprint does not match, jfcrypt aborts before writing any output. Colons and case are optional when supplying the pin. Scripts should always pin: it turns a substituted key file into a hard failure instead of silent encryption to the attacker's key.
 
 ## Header Format
 
