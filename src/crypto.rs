@@ -40,19 +40,25 @@ pub const HEADER_LEN: usize = 1 + DERIVED_KEY_SIZE + NONCE_PREFIX_LEN; // 40
 pub const FIRST_PT_MAX: usize = SEGMENT_SIZE - HEADER_LEN - TAG_SIZE; // 1048520
 pub const MIDDLE_PT_MAX: usize = SEGMENT_SIZE - TAG_SIZE; // 1048560
 
+/// First segment's maximum size ON WIRE (plaintext + tag): the Tink stream
+/// header shares the first 1 MiB segment.
+pub const WIRE_FIRST_MAX: usize = SEGMENT_SIZE - HEADER_LEN; // 1048536
+/// Every subsequent segment's maximum size on wire.
+pub const WIRE_MIDDLE_MAX: usize = SEGMENT_SIZE; // 1048576
+
 /// Writes the 32-byte HKDF-derived segment key into `out`. Caller is
 /// responsible for zeroizing `out` once consumed (e.g. after constructing
 /// the AES-GCM cipher). Both current callers do this. Taking `out` by
 /// mutable reference avoids leaving a derived-key copy in a return-value
 /// stack slot after the caller has already zeroized its local.
-fn derive_segment_key(main_key: &[u8], salt: &[u8], out: &mut [u8; DERIVED_KEY_SIZE]) {
+pub(crate) fn derive_segment_key(main_key: &[u8], salt: &[u8], out: &mut [u8; DERIVED_KEY_SIZE]) {
     let hk = Hkdf::<Sha256>::new(Some(salt), main_key);
     // info = empty (jfcrypt uses empty associated data)
     hk.expand(b"", out)
         .expect("HKDF-SHA256 expand to 32 bytes is infallible");
 }
 
-fn build_nonce(prefix: &[u8], seg: u32, last: bool) -> [u8; 12] {
+pub(crate) fn build_nonce(prefix: &[u8], seg: u32, last: bool) -> [u8; 12] {
     let mut n = [0u8; 12];
     n[..NONCE_PREFIX_LEN].copy_from_slice(prefix);
     n[NONCE_PREFIX_LEN..NONCE_PREFIX_LEN + 4].copy_from_slice(&seg.to_be_bytes());

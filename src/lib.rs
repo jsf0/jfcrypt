@@ -29,6 +29,7 @@ pub mod encrypt;
 pub mod errors;
 pub mod header;
 pub mod keysource;
+pub mod verify;
 pub mod xwing;
 
 pub use decrypt::{decrypt, DecryptingReader};
@@ -39,6 +40,7 @@ pub use keysource::{
     key_from_keyfile, key_from_passphrase, key_from_raw_bytes, key_from_xwing_private_key,
     key_from_xwing_public_key, KeySource,
 };
+pub use verify::{verify_file, verify_serial, VerifyReport};
 pub use xwing::{
     generate_key_pair, XWING_CIPHERTEXT_LEN, XWING_PRIVATE_KEY_LEN, XWING_PUBLIC_KEY_LEN,
 };

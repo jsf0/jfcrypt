@@ -57,6 +57,7 @@ jfcrypt <command> [options] [file]
 |---------|-------------|
 | `-e` / `--encrypt` | Encrypt a file or stdin |
 | `-d` / `--decrypt` | Decrypt a file or stdin |
+| `--verify` / `-V` | Verify integrity: authenticate every segment without writing any plaintext |
 | `--info` | Show encryption metadata from a file header |
 | `--keygen [name]` | Generate an X-Wing hybrid post-quantum keypair |
 | `--completions SHELL` | Print shell completions (bash, zsh, fish) |
@@ -99,6 +100,9 @@ jfcrypt -e backup.tar
 
 # Decrypt a file (output: backup.tar)
 jfcrypt -d backup.tar.jfc
+
+# Verify a file's integrity without writing any plaintext
+jfcrypt --verify backup.tar.jfc
 
 # Pipe mode (stdin/stdout)
 tar cf - /data | jfcrypt -e > backup.jfc
@@ -244,6 +248,19 @@ println!("Algorithm: {}", r.header.kdf.algorithm);
 r.read_to_end(&mut plaintext)?;
 ```
 
+### Verification
+
+```rust
+use jfcrypt::{verify_file, KeySource};
+
+// Authenticate every segment of a file without writing any plaintext.
+// Binary-format files are verified in parallel (one worker per core,
+// capped at 32); base64 files fall back to the streaming decryptor.
+let mut ks = KeySource::from_keyfile("k.key")?;
+let report = verify_file("backup.tar.jfc".as_ref(), &mut ks)?;
+println!("{} segments, {} bytes authenticated", report.segments, report.ciphertext_bytes);
+```
+
 ### Key generation
 
 ```rust
@@ -278,6 +295,7 @@ let (seed, pub_key) = generate_key_pair()?;
 - Core dumps are disabled at startup via `setrlimit(RLIMIT_CORE, 0)`
 - Argon2 header parameters are bounded (time ≤ 4096, 1 MiB ≤ memory ≤ 16 GiB, threads ≤ 64), enforced identically when encrypting and when parsing headers, limiting resource-exhaustion attacks from crafted headers
 - The header `version` is pinned to the supported set (`1.0.0`, the version emitted by both the Go tool and this port); unknown versions are rejected rather than mis-parsed
+- `--verify` authenticates the whole file with the same segment keys and nonces as decrypt, answers the same pass/fail bit decrypt already exposes, and preserves truncation detection: parallel and serial verdicts are checked equal by a differential test suite
 
 ### Operational security notes
 

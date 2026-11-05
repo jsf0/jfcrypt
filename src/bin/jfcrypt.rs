@@ -16,9 +16,9 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroize;
 
 use jfcrypt::{
-    decrypt, encrypt, generate_key_pair, parse_header, EncryptingWriter, Format, KeySource,
-    Options, DEFAULT_ARGON2_MEMORY, DEFAULT_ARGON2_THREADS, DEFAULT_ARGON2_TIME,
-    MAX_ARGON2_MEMORY_KIB, MAX_ARGON2_TIME, VERSION, XWING_PRIVATE_KEY_LEN,
+    decrypt, encrypt, generate_key_pair, parse_header, verify_file, verify_serial,
+    EncryptingWriter, Format, KeySource, Options, DEFAULT_ARGON2_MEMORY, DEFAULT_ARGON2_THREADS,
+    DEFAULT_ARGON2_TIME, MAX_ARGON2_MEMORY_KIB, MAX_ARGON2_TIME, VERSION, XWING_PRIVATE_KEY_LEN,
 };
 
 const SEALED_EXT: &str = ".jfc";
@@ -188,6 +188,18 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 remove_failed_output(out_path.as_deref());
             }
             res?;
+        }
+        "--verify" | "-V" => {
+            if co.pubkey_file.is_some() {
+                return Err(
+                    "--pubkey cannot be used with --verify; use --privkey, --keyfile, or a passphrase"
+                        .into(),
+                );
+            }
+            if co.output_file.is_some() {
+                return Err("--output cannot be used with --verify (verify writes nothing)".into());
+            }
+            run_verify(&co)?;
         }
         "--info" => {
             let input_file = co.positional.first().cloned();
@@ -431,6 +443,16 @@ fn do_decrypt<R: Read, W: Write>(
     mut dst: W,
     co: &CliOpts,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let mut ks = acquire_decrypt_key(co)?;
+    decrypt(&mut dst, src, &mut ks)?;
+    Ok(())
+}
+
+/// Build the KeySource for decryption-side commands (decrypt / verify),
+/// shared so both paths accept exactly the same key options: --privkey
+/// (optionally passphrase-encrypted), --keyfile, or an interactive /
+/// env / fd passphrase.
+fn acquire_decrypt_key(co: &CliOpts) -> Result<KeySource, Box<dyn std::error::Error>> {
     if let Some(path) = &co.privkey_file {
         #[cfg(unix)]
         warn_if_permissive_privkey(path);
@@ -450,10 +472,9 @@ fn do_decrypt<R: Read, W: Write>(
                 .map_err(|e| format!("failed to decrypt private key: {}", e))?;
             data.zeroize();
 
-            let mut pk = keysource_from_priv_bytes(&dec)?;
+            let pk = keysource_from_priv_bytes(&dec)?;
             dec.zeroize();
-            decrypt(&mut dst, src, &mut pk)?;
-            return Ok(());
+            return Ok(pk);
         }
         let mut decoded = {
             let trimmed = trim_ascii(&data);
@@ -463,20 +484,41 @@ fn do_decrypt<R: Read, W: Write>(
                 .map_err(|e| format!("failed to decode private key: {}", e))?
         };
         data.zeroize();
-        let mut pk = keysource_from_priv_bytes(&decoded)?;
+        let pk = keysource_from_priv_bytes(&decoded)?;
         decoded.zeroize();
-        decrypt(&mut dst, src, &mut pk)?;
-        return Ok(());
+        return Ok(pk);
     }
     if let Some(path) = &co.keyfile {
-        let mut ks = KeySource::from_keyfile(path)?;
-        decrypt(&mut dst, src, &mut ks)?;
-        return Ok(());
+        return Ok(KeySource::from_keyfile(path)?);
     }
     let mut pass = get_passphrase("Enter passphrase: ", co.passphrase_fd)?;
-    let mut ks = KeySource::from_passphrase(&pass);
+    let ks = KeySource::from_passphrase(&pass);
     pass.zeroize();
-    decrypt(&mut dst, src, &mut ks)?;
+    Ok(ks)
+}
+
+/// `--verify` / `-V`: authenticate a file (or stdin) without producing
+/// plaintext. Exit semantics match decrypt: 0 = every segment
+/// authenticated through the final one, 1 = failure. Parallel for
+/// binary-format files, serial for base64 files and stdin.
+fn run_verify(co: &CliOpts) -> Result<(), Box<dyn std::error::Error>> {
+    match co.positional.first() {
+        Some(p) => {
+            let mut ks = acquire_decrypt_key(co)?;
+            let report = verify_file(Path::new(p), &mut ks)?;
+            eprintln!(
+                "OK: verified {} segment{}, {} bytes of ciphertext authenticated",
+                report.segments,
+                if report.segments == 1 { "" } else { "s" },
+                report.ciphertext_bytes
+            );
+        }
+        None => {
+            let mut ks = acquire_decrypt_key(co)?;
+            verify_serial(io::stdin(), &mut ks)?;
+            eprintln!("OK: stream verified (all segments authenticated)");
+        }
+    }
     Ok(())
 }
 
@@ -849,6 +891,8 @@ USAGE:
 COMMANDS:
     --encrypt, -e       Encrypt (file or STDIN)
     --decrypt, -d       Decrypt (file or STDIN)
+    --verify, -V        Verify integrity: authenticate every segment
+                        without writing any output (file or STDIN)
     --info              Show header info (file or STDIN)
     --keygen [name]     Generate an X-Wing hybrid KEM keypair
     --help, -h          Show this help message
@@ -888,6 +932,9 @@ EXAMPLES:
     # Decrypt a file (output: backup.tar)
     jfcrypt -d backup.tar.jfc
 
+    # Verify a file's integrity without writing any plaintext
+    jfcrypt --verify backup.tar.jfc
+
     # Encrypt with explicit output
     jfcrypt -e -o=encrypted.bin backup.tar
 
@@ -925,6 +972,8 @@ SECURITY:
     - Each segment is independently authenticated
     - Safe for files of any size (streams with constant memory)
     - Always verify the public key fingerprint out-of-band before encrypting
+    - --verify checks a whole file's integrity in parallel without
+      producing plaintext; exit 0 means every segment authenticated
     - --pubkey-fingerprint pins the expected key: a substituted key file
       aborts encryption instead of encrypting to the attacker's key
     - Public key files (.pub) are not authenticated -- verify fingerprints
@@ -938,7 +987,7 @@ _jfcrypt() {
     local cur prev words cword
     _init_completion || return
 
-    local commands="--encrypt -e --decrypt -d --info --keygen --help -h --version -v"
+    local commands="--encrypt -e --decrypt -d --verify -V --info --keygen --help -h --version -v"
     local opts="--base64 -b --armor -a --memory= -m= --iterations= -i= --keyfile= -k= --pubkey= --pubkey-fingerprint= --privkey= --output= -o= --no-passphrase --passphrase-fd= --pass-fd= --completions --man"
 
     case "$prev" in
@@ -985,6 +1034,8 @@ _jfcrypt() {
         '-e[Encrypt (file or STDIN)]'
         '--decrypt[Decrypt (file or STDIN)]'
         '-d[Decrypt (file or STDIN)]'
+        '--verify[Verify integrity without writing output]'
+        '-V[Verify integrity without writing output]'
         '--info[Show header info]'
         '--keygen[Generate hybrid X25519+ML-KEM-768 keypair]'
         '--help[Show help]'
@@ -1021,6 +1072,7 @@ _jfcrypt "$@"
 const FISH_COMPLETION: &str = r#"# fish completion for jfcrypt
 complete -c jfcrypt -n '__fish_use_subcommand' -l encrypt -s e -d 'Encrypt (file or STDIN)'
 complete -c jfcrypt -n '__fish_use_subcommand' -l decrypt -s d -d 'Decrypt (file or STDIN)'
+complete -c jfcrypt -n '__fish_use_subcommand' -l verify -s V -d 'Verify integrity without writing output'
 complete -c jfcrypt -n '__fish_use_subcommand' -l info -d 'Show header info'
 complete -c jfcrypt -n '__fish_use_subcommand' -l keygen -d 'Generate hybrid keypair'
 complete -c jfcrypt -n '__fish_use_subcommand' -l help -s h -d 'Show help'
@@ -1071,6 +1123,20 @@ Encrypt a file or STDIN.
 .TP
 .B \-\-decrypt, \-d
 Decrypt a file or STDIN.
+.TP
+.B \-\-verify, \-V
+Verify a whole encrypted file (or STDIN) by authenticating every AES-GCM
+segment without writing any plaintext. Exit status 0 means every segment
+authenticated through the final one; tampering, truncation, or a wrong
+key yields a nonzero status. Binary-format files are verified in parallel
+(one worker per core, bounded at 32, at most one segment buffer each);
+base64 files and STDIN use the streaming decryptor into a sink. Accepts
+the same key options as
+.B \-\-decrypt
+(
+.B \-\-privkey,
+.B \-\-keyfile,
+or a passphrase).
 .TP
 .B \-\-info
 Show the header metadata of an encrypted file as JSON.
@@ -1153,6 +1219,14 @@ Decrypt a file:
 .RS
 .nf
 jfcrypt -d backup.tar.jfc
+.fi
+.RE
+.PP
+Verify a file without writing plaintext anywhere:
+.PP
+.RS
+.nf
+jfcrypt --verify backup.tar.jfc
 .fi
 .RE
 .PP
