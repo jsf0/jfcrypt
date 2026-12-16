@@ -22,6 +22,8 @@ x25519-dalek = { version = "3", features = ["static_secrets"] }
 ml-kem = { version = "0.2", features = ["deterministic", "zeroize"] }
 ml-dsa = { version = "0.1.3", features = ["zeroize", "pkcs8"] }
 getrandom = { version = "0.4", features = ["sys_rng"] }
+hybrid-array = { version = "0.4", features = ["alloc", "extra-sizes"] }
+shake = "0.1"
 rand = "0.8"
 base64 = "0.22"
 serde = { version = "1", features = ["derive"] }

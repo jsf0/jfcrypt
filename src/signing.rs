@@ -1,17 +1,25 @@
 //! ML-DSA-87 signing-key generation, standard encodings, and identity.
 
 use crate::errors::{Error, Result};
+use crate::signature_format::{DetachedSignature, SignatureSuite, SIGNATURE_CONTEXT};
 use crate::{decrypt, encrypt, KeySource, Options};
 use getrandom::{rand_core::TryRng, SysRng};
+use hybrid_array::{sizes::U64, Array};
 use ml_dsa::pkcs8::{DecodePrivateKey, DecodePublicKey, EncodePrivateKey, EncodePublicKey};
-use ml_dsa::{signature::Keypair, MlDsa87, Seed, SigningKey, VerifyingKey};
-use std::io::Cursor;
+use ml_dsa::{
+    signature::{digest::Update, rand_core::TryCryptoRng, Keypair},
+    EncodedSignature, MlDsa87, Seed, Signature, SigningKey, VerifyingKey,
+};
+use shake::Shake256;
+use std::io::{Cursor, Read, Write};
 use zeroize::{Zeroize, Zeroizing};
 
 pub const PKCS8_SEED_DER_LEN: usize = 54;
 pub const SPKI_DER_LEN: usize = 2614;
 pub const SIGNING_KEY_ID_LEN: usize = 64;
 pub const SIGNING_FINGERPRINT_HEX_LEN: usize = 128;
+pub const SIGNING_READ_SIZE: usize = 64 * 1024;
+pub type Mu = Array<u8, U64>;
 
 pub type MlDsaSigningKey = SigningKey<MlDsa87>;
 pub type MlDsaVerifyingKey = VerifyingKey<MlDsa87>;
@@ -164,6 +172,181 @@ pub fn decrypt_private_key(data: &[u8], passphrase: &[u8]) -> Result<MlDsaSignin
     let mut key_source = KeySource::from_passphrase(passphrase);
     decrypt(&mut *private_der, Cursor::new(data), &mut key_source)?;
     decode_private_key_owned(private_der)
+}
+
+/// Compute the FIPS 204 external message representative over explicit parts.
+pub fn compute_mu_parts(
+    verifying_key: &MlDsaVerifyingKey,
+    parts: &[&[u8]],
+    context: &[u8],
+) -> Result<Mu> {
+    verifying_key
+        .compute_mu(
+            |shake| {
+                for part in parts {
+                    shake.update(part);
+                }
+                Ok(())
+            },
+            context,
+        )
+        .map_err(|_| Error::crypto("external-mu computation failed"))
+}
+
+fn compute_mu_reader_with_context<R: Read>(
+    verifying_key: &MlDsaVerifyingKey,
+    reader: &mut R,
+    context: &[u8],
+) -> Result<Mu> {
+    let mut io_error: Option<std::io::Error> = None;
+    let result = verifying_key.compute_mu(
+        |shake| {
+            let mut buffer = [0u8; SIGNING_READ_SIZE];
+            loop {
+                match reader.read(&mut buffer) {
+                    Ok(0) => return Ok(()),
+                    Ok(count) => shake.update(&buffer[..count]),
+                    Err(error) => {
+                        io_error = Some(error);
+                        return Err(ml_dsa::Error::new());
+                    }
+                }
+            }
+        },
+        context,
+    );
+    if let Some(error) = io_error {
+        return Err(Error::Io(error));
+    }
+    result.map_err(|_| Error::crypto("external-mu computation failed"))
+}
+
+fn packet_from_mu<G: TryCryptoRng>(
+    signing_key: &MlDsaSigningKey,
+    verifying_key: &MlDsaVerifyingKey,
+    mu: &Mu,
+    rng: &mut G,
+) -> Result<DetachedSignature> {
+    let signature = signing_key
+        .expanded_key()
+        .sign_mu_randomized(mu, rng)
+        .map_err(|_| Error::crypto("ML-DSA-87 randomized signing failed"))?;
+    DetachedSignature::new(
+        SignatureSuite::MlDsa87,
+        signing_key_id(verifying_key)?,
+        signature.encode().to_vec(),
+    )
+}
+
+/// Sign an exact byte stream with production randomized ML-DSA-87.
+pub fn sign_reader<R: Read>(
+    signing_key: &MlDsaSigningKey,
+    reader: &mut R,
+) -> Result<DetachedSignature> {
+    sign_reader_with_rng(signing_key, reader, &mut SysRng)
+}
+
+/// Sign an exact byte stream with a caller-provided provider-native RNG.
+/// Production callers should use [`sign_reader`]; fixed RNGs are for vectors.
+pub fn sign_reader_with_rng<R: Read, G: TryCryptoRng>(
+    signing_key: &MlDsaSigningKey,
+    reader: &mut R,
+    rng: &mut G,
+) -> Result<DetachedSignature> {
+    let public = verifying_key(signing_key);
+    let mu = compute_mu_reader_with_context(&public, reader, SIGNATURE_CONTEXT)?;
+    packet_from_mu(signing_key, &public, &mu, rng)
+}
+
+/// Verify an exact byte stream and key ID under the jfcrypt context.
+pub fn verify_reader<R: Read>(
+    verifying_key: &MlDsaVerifyingKey,
+    reader: &mut R,
+    packet: &DetachedSignature,
+) -> Result<bool> {
+    verify_reader_with_context(verifying_key, reader, packet, SIGNATURE_CONTEXT)
+}
+
+/// Verify an exact byte stream and key ID under an explicit context.
+pub fn verify_reader_with_context<R: Read>(
+    verifying_key: &MlDsaVerifyingKey,
+    reader: &mut R,
+    packet: &DetachedSignature,
+    context: &[u8],
+) -> Result<bool> {
+    if packet.suite() != SignatureSuite::MlDsa87
+        || packet.key_id() != &signing_key_id(verifying_key)?
+    {
+        return Ok(false);
+    }
+    let encoded = match EncodedSignature::<MlDsa87>::try_from(packet.signature()) {
+        Ok(encoded) => encoded,
+        Err(_) => return Ok(false),
+    };
+    let signature = match Signature::<MlDsa87>::decode(&encoded) {
+        Some(signature) => signature,
+        None => return Ok(false),
+    };
+    let mu = compute_mu_reader_with_context(verifying_key, reader, context)?;
+    Ok(verifying_key.verify_mu(&mu, &signature))
+}
+
+/// A destination writer that absorbs exactly the prefix accepted by the inner writer.
+pub struct SignatureTeeWriter<'a, 'b, W: Write, D: Update> {
+    destination: &'a mut W,
+    digest: &'b mut D,
+}
+
+impl<'a, 'b, W: Write, D: Update> SignatureTeeWriter<'a, 'b, W, D> {
+    pub fn new(destination: &'a mut W, digest: &'b mut D) -> Self {
+        Self {
+            destination,
+            digest,
+        }
+    }
+}
+
+impl<W: Write, D: Update> Write for SignatureTeeWriter<'_, '_, W, D> {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let accepted = self.destination.write(data)?;
+        self.digest.update(&data[..accepted]);
+        Ok(accepted)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.destination.flush()
+    }
+}
+
+/// Run an output operation through the tee, then sign the exact emitted bytes.
+/// The original operation/I/O error is preserved outside the provider callback.
+pub fn sign_with_writer<'a, W: Write + 'a, G: TryCryptoRng, F>(
+    signing_key: &MlDsaSigningKey,
+    destination: &'a mut W,
+    operation: F,
+    rng: &mut G,
+) -> Result<DetachedSignature>
+where
+    F: for<'b> FnOnce(&mut SignatureTeeWriter<'a, 'b, W, Shake256>) -> Result<()>,
+{
+    let public = verifying_key(signing_key);
+    let mut operation_error: Option<Error> = None;
+    let mu_result = public.compute_mu(
+        |shake| {
+            let mut tee = SignatureTeeWriter::new(destination, shake);
+            if let Err(error) = operation(&mut tee) {
+                operation_error = Some(error);
+                return Err(ml_dsa::Error::new());
+            }
+            Ok(())
+        },
+        SIGNATURE_CONTEXT,
+    );
+    if let Some(error) = operation_error {
+        return Err(error);
+    }
+    let mu = mu_result.map_err(|_| Error::crypto("external-mu computation failed"))?;
+    packet_from_mu(signing_key, &public, &mu, rng)
 }
 
 #[cfg(test)]
