@@ -30,6 +30,7 @@ pub mod errors;
 pub mod header;
 pub mod keysource;
 pub mod signature_format;
+pub mod signing;
 pub mod verify;
 pub mod xwing;
 

@@ -30,6 +30,10 @@ pub enum Error {
     InvalidSignaturePacket(String),
     #[error("jfcrypt: unsupported signature suite: 0x{0:04X}")]
     UnsupportedSignatureSuite(u16),
+    #[error("jfcrypt: malformed signing fingerprint{}: expected 128 hex digits (64 bytes), optional ':' separators", fmt_msg(.0))]
+    MalformedSigningFingerprint(String),
+    #[error("jfcrypt: signing fingerprint mismatch: expected {expected}, got {actual}")]
+    SigningFingerprintMismatch { expected: String, actual: String },
     #[error("jfcrypt: key encapsulation failed{}", fmt_msg(.0))]
     KemFailed(String),
     /// A user-supplied fingerprint pin could not be parsed (fail closed).
