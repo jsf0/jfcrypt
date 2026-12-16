@@ -21,6 +21,7 @@ use jfcrypt::{
 };
 
 const SEALED_EXT: &str = ".jfc";
+mod signing_cli;
 const PASSPHRASE_ENV_VAR: &str = "JFCRYPT_PASSPHRASE";
 /// Upper bound on passphrase length accepted from `--pass-fd` (or any
 /// source). Real passphrases are far shorter; the cap bounds memory use
@@ -211,6 +212,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .cloned()
                 .unwrap_or_else(|| "jfcrypt".to_string());
             run_keygen(&key_name, &opts, co.no_passphrase, co.passphrase_fd)?;
+        }
+        "--signing-keygen" => {
+            let key_name = co
+                .positional
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "signing".to_string());
+            signing_cli::run_signing_keygen(&key_name, &opts, co.no_passphrase, co.passphrase_fd)?;
         }
         "--help" | "-h" => {
             print_usage();

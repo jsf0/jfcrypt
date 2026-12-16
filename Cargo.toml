@@ -2,6 +2,7 @@
 name = "jfcrypt"
 version = "1.0.0"
 edition = "2021"
+autobins = false
 description = "Streaming authenticated encryption for large files (Rust port)"
 license = "BSD-2-Clause"
 
