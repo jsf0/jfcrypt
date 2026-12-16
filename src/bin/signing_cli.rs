@@ -5,11 +5,12 @@ use jfcrypt::signature_format::{decode_detached_signature, DetachedSignature};
 use jfcrypt::signing::{
     decode_private_key, decode_public_key, decrypt_private_key, encode_private_key,
     encode_public_key, generate_signing_key, protect_private_key, sign_reader, signing_fingerprint,
-    signing_key_id, verify_reader, verify_signing_fingerprint, verifying_key, MlDsaSigningKey,
+    signing_key_id, verify_reader, verify_signing_fingerprint, verify_with_reader, verifying_key,
+    MlDsaSigningKey, MlDsaVerifyingKey,
 };
-use jfcrypt::{Format, Options};
+use jfcrypt::{decrypt, Format, KeySource, Options};
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, Write};
 use std::path::Path;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -79,14 +80,15 @@ fn read_capped_regular_file(
     path: &str,
     cap: usize,
 ) -> Result<Zeroizing<Vec<u8>>, Box<dyn std::error::Error>> {
-    let metadata = fs::symlink_metadata(path)?;
+    let metadata =
+        fs::symlink_metadata(path).map_err(|error| format!("failed to inspect {path}: {error}"))?;
     if !metadata.file_type().is_file() {
         return Err(format!("{path} must be a regular, non-symlink file").into());
     }
     if metadata.len() > cap as u64 {
         return Err(format!("{path} exceeds the {cap}-byte cap").into());
     }
-    let file = fs::File::open(path)?;
+    let file = fs::File::open(path).map_err(|error| format!("failed to open {path}: {error}"))?;
     let mut limited = Read::take(file, (cap + 1) as u64);
     let mut data = Zeroizing::new(Vec::with_capacity(metadata.len() as usize));
     limited.read_to_end(&mut data)?;
@@ -160,12 +162,11 @@ pub(crate) fn run_detach_sign(
 
 const PUBLIC_KEY_FILE_CAP: usize = 8192;
 
-pub(crate) fn run_verify_detached(
+pub(crate) fn load_detached_verification(
     signature_path: &str,
-    data_path: &str,
     verifying_key_path: &str,
     pinned_fingerprint: &str,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<(DetachedSignature, MlDsaVerifyingKey), Box<dyn std::error::Error>> {
     let armored_or_binary = read_capped_regular_file(signature_path, MAX_ARMORED_PACKET)?;
     let raw_packet = if armored_or_binary.starts_with(b"-----BEGIN JFCRYPT SIGNATURE-----") {
         armor_decode(ArmorType::Signature, &armored_or_binary)?
@@ -180,12 +181,60 @@ pub(crate) fn run_verify_detached(
     if packet.key_id() != &signing_key_id(&public_key)? {
         return Err("signature packet key ID does not match the pinned verification key".into());
     }
+    Ok((packet, public_key))
+}
 
+pub(crate) fn run_verify_detached(
+    signature_path: &str,
+    data_path: &str,
+    verifying_key_path: &str,
+    pinned_fingerprint: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (packet, public_key) =
+        load_detached_verification(signature_path, verifying_key_path, pinned_fingerprint)?;
     let mut data = fs::File::open(data_path)?;
     if !verify_reader(&public_key, &mut data, &packet)? {
         return Err("ML-DSA-87 signature verification failed".into());
     }
     eprintln!("Key ID: {}", signing_fingerprint(&public_key)?);
     eprintln!("OK: ML-DSA-87 signature verified");
+    Ok(())
+}
+
+pub(crate) fn open_verified_ciphertext(
+    data_path: &str,
+    signature_path: &str,
+    verifying_key_path: &str,
+    pinned_fingerprint: &str,
+) -> Result<(fs::File, DetachedSignature, MlDsaVerifyingKey), Box<dyn std::error::Error>> {
+    let (packet, public_key) =
+        load_detached_verification(signature_path, verifying_key_path, pinned_fingerprint)?;
+    let mut data = fs::File::open(data_path)?;
+    if !verify_reader(&public_key, &mut data, &packet)? {
+        return Err("ML-DSA-87 signature verification failed before decryption".into());
+    }
+    data.rewind()?;
+    Ok((data, packet, public_key))
+}
+
+pub(crate) fn decrypt_verified<W: Write>(
+    data: &mut fs::File,
+    packet: &DetachedSignature,
+    public_key: &MlDsaVerifyingKey,
+    destination: &mut W,
+    key: &mut KeySource,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let valid = verify_with_reader(public_key, data, packet, |reader| {
+        decrypt(&mut *destination, reader, key)
+    })?;
+    if !valid {
+        return Err(
+            "second ML-DSA-87 check failed; consumed ciphertext differs from verified ciphertext"
+                .into(),
+        );
+    }
+    destination.flush()?;
+    eprintln!("Key ID: {}", signing_fingerprint(public_key)?);
+    eprintln!("OK: ML-DSA-87 signature verified through bound decryption");
     Ok(())
 }

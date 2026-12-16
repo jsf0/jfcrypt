@@ -68,6 +68,8 @@ struct CliOpts {
     signature_armor: bool,
     verify_key_file: Option<String>,
     verify_key_fingerprint: Option<String>,
+    require_signature: bool,
+    signature_file: Option<String>,
     positional: Vec<String>,
 }
 
@@ -131,6 +133,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             co.verify_key_file = Some(v.to_string());
         } else if let Some(v) = arg.strip_prefix("--verify-key-fingerprint=") {
             co.verify_key_fingerprint = Some(v.to_string());
+        } else if arg == "--require-signature" {
+            co.require_signature = true;
+        } else if let Some(v) = arg.strip_prefix("--signature=") {
+            co.signature_file = Some(v.to_string());
         } else if let Some(v) = arg.strip_prefix("--output=") {
             co.output_file = Some(v.to_string());
         } else if let Some(v) = arg.strip_prefix("-o=") {
@@ -262,13 +268,63 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 return Err("--pubkey cannot be used with --decrypt, use --privkey".into());
             }
             let input_file = co.positional.first().cloned();
-            let (src, dst, out_path) =
-                open_io(input_file.as_deref(), co.output_file.as_deref(), false)?;
-            let res = do_decrypt(src, dst, &co);
-            if res.is_err() {
-                remove_failed_output(out_path.as_deref());
+            if co.require_signature {
+                if co.positional.len() != 1 {
+                    return Err("--require-signature requires exactly one ciphertext file path; stdin/stdout are not supported".into());
+                }
+                let signature = co
+                    .signature_file
+                    .as_deref()
+                    .ok_or("--require-signature requires --signature=PATH")?;
+                let verifying_key = co
+                    .verify_key_file
+                    .as_deref()
+                    .ok_or("--require-signature currently requires --verify-key=PATH")?;
+                let fingerprint = co
+                    .verify_key_fingerprint
+                    .as_deref()
+                    .ok_or("--require-signature requires a full --verify-key-fingerprint")?;
+                let input = input_file.as_deref().expect("one required positional path");
+                let output = co
+                    .output_file
+                    .clone()
+                    .or_else(|| input.strip_suffix(SEALED_EXT).map(str::to_string));
+                let output =
+                    output.ok_or("cannot determine plaintext output name; use --output=PATH")?;
+                signing_cli::preflight_new_output(&output, "plaintext output")?;
+
+                let (mut data, packet, public_key) = signing_cli::open_verified_ciphertext(
+                    input,
+                    signature,
+                    verifying_key,
+                    fingerprint,
+                )?;
+                let mut key = acquire_decrypt_key(&co)?;
+                let mut destination = create_output_file(&output, false)
+                    .map_err(|error| format!("failed to create output file: {error}"))?;
+                let result = signing_cli::decrypt_verified(
+                    &mut data,
+                    &packet,
+                    &public_key,
+                    &mut destination,
+                    &mut key,
+                );
+                if result.is_err() {
+                    remove_failed_output(Some(&output));
+                }
+                result?;
+            } else {
+                if co.signature_file.is_some() {
+                    return Err("--signature requires --require-signature during decryption".into());
+                }
+                let (src, dst, out_path) =
+                    open_io(input_file.as_deref(), co.output_file.as_deref(), false)?;
+                let res = do_decrypt(src, dst, &co);
+                if res.is_err() {
+                    remove_failed_output(out_path.as_deref());
+                }
+                res?;
             }
-            res?;
         }
         "--verify" | "-V" => {
             if co.pubkey_file.is_some() {

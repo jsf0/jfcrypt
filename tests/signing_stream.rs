@@ -4,8 +4,10 @@ use jfcrypt::signature_format::{
 };
 use jfcrypt::signing::{
     generate_signing_key, sign_reader, sign_reader_with_rng, sign_with_writer, signing_key_id,
-    verify_reader, verify_reader_with_context, verifying_key, SignatureTeeWriter,
+    verify_reader, verify_reader_with_context, verify_with_reader, verifying_key,
+    SignatureTeeWriter,
 };
+use jfcrypt::{decrypt, encrypt, key_from_raw_bytes};
 use ml_dsa::signature::rand_core::{Infallible, TryCryptoRng, TryRng};
 use std::io::{self, Cursor, Read, Write};
 
@@ -301,4 +303,99 @@ fn one_gib_stream_probe() {
         &packet
     )
     .unwrap());
+}
+
+#[test]
+fn bound_reader_consumes_original_descriptor_after_path_replacement() {
+    use std::io::Seek;
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("bound.jfc");
+    let original_path = temp.path().join("renamed.jfc");
+    let plaintext = b"descriptor-bound plaintext".to_vec();
+    let mut encryption_key = key_from_raw_bytes([9u8; 32]);
+    let mut ciphertext = Vec::new();
+    encrypt(
+        &mut ciphertext,
+        Cursor::new(&plaintext),
+        &mut encryption_key,
+        None,
+    )
+    .unwrap();
+    let sk = generate_signing_key().unwrap();
+    let vk = verifying_key(&sk);
+    let packet = sign_reader(&sk, &mut Cursor::new(&ciphertext)).unwrap();
+    std::fs::write(&path, &ciphertext).unwrap();
+    let mut file = std::fs::File::open(&path).unwrap();
+    assert!(verify_reader(&vk, &mut file, &packet).unwrap());
+
+    std::fs::rename(&path, &original_path).unwrap();
+    std::fs::write(&path, b"planted replacement").unwrap();
+    file.rewind().unwrap();
+    let mut output = Vec::new();
+    let mut decryption_key = key_from_raw_bytes([9u8; 32]);
+    assert!(verify_with_reader(&vk, &mut file, &packet, |reader| {
+        decrypt(&mut output, reader, &mut decryption_key)
+    })
+    .unwrap());
+    assert_eq!(output, plaintext);
+}
+
+#[test]
+fn bound_reader_second_signature_check_detects_same_inode_mutation() {
+    use std::io::Seek;
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("bound.jfc");
+    let plaintext_a = b"first authenticated plaintext".to_vec();
+    let plaintext_b = b"replacement authenticated plaintext".to_vec();
+    let mut encryption_key = key_from_raw_bytes([7u8; 32]);
+    let mut ciphertext_a = Vec::new();
+    encrypt(
+        &mut ciphertext_a,
+        Cursor::new(&plaintext_a),
+        &mut encryption_key,
+        None,
+    )
+    .unwrap();
+    let mut ciphertext_b = Vec::new();
+    encrypt(
+        &mut ciphertext_b,
+        Cursor::new(&plaintext_b),
+        &mut encryption_key,
+        None,
+    )
+    .unwrap();
+
+    let sk = generate_signing_key().unwrap();
+    let vk = verifying_key(&sk);
+    let packet = sign_reader(&sk, &mut Cursor::new(&ciphertext_a)).unwrap();
+    std::fs::write(&path, &ciphertext_a).unwrap();
+    let mut file = std::fs::File::open(&path).unwrap();
+    assert!(verify_reader(&vk, &mut file, &packet).unwrap());
+    file.rewind().unwrap();
+
+    let mut plaintext = Vec::new();
+    let mut decryption_key = key_from_raw_bytes([7u8; 32]);
+    assert!(verify_with_reader(&vk, &mut file, &packet, |reader| {
+        decrypt(&mut plaintext, reader, &mut decryption_key)
+    })
+    .unwrap());
+    assert_eq!(plaintext, plaintext_a);
+
+    file.rewind().unwrap();
+    let mut replacement_plaintext = Vec::new();
+    let mut replacement_key = key_from_raw_bytes([7u8; 32]);
+    let valid = verify_with_reader(&vk, &mut file, &packet, |reader| {
+        // Truncate and replace the same inode after the first signature pass.
+        // The replacement is valid AEAD ciphertext under the same key, but is
+        // not the artifact whose signature was checked initially.
+        let mut replacement = std::fs::File::create(&path)?;
+        replacement.write_all(&ciphertext_b)?;
+        replacement.flush()?;
+        decrypt(&mut replacement_plaintext, reader, &mut replacement_key)
+    })
+    .unwrap();
+    assert!(!valid);
+    assert_eq!(replacement_plaintext, plaintext_b);
 }

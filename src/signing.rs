@@ -267,6 +267,22 @@ pub fn verify_reader<R: Read>(
     verify_reader_with_context(verifying_key, reader, packet, SIGNATURE_CONTEXT)
 }
 
+fn packet_signature(
+    verifying_key: &MlDsaVerifyingKey,
+    packet: &DetachedSignature,
+) -> Result<Option<Signature<MlDsa87>>> {
+    if packet.suite() != SignatureSuite::MlDsa87
+        || packet.key_id() != &signing_key_id(verifying_key)?
+    {
+        return Ok(None);
+    }
+    let encoded = match EncodedSignature::<MlDsa87>::try_from(packet.signature()) {
+        Ok(encoded) => encoded,
+        Err(_) => return Ok(None),
+    };
+    Ok(Signature::<MlDsa87>::decode(&encoded))
+}
+
 /// Verify an exact byte stream and key ID under an explicit context.
 pub fn verify_reader_with_context<R: Read>(
     verifying_key: &MlDsaVerifyingKey,
@@ -274,20 +290,63 @@ pub fn verify_reader_with_context<R: Read>(
     packet: &DetachedSignature,
     context: &[u8],
 ) -> Result<bool> {
-    if packet.suite() != SignatureSuite::MlDsa87
-        || packet.key_id() != &signing_key_id(verifying_key)?
-    {
+    let Some(signature) = packet_signature(verifying_key, packet)? else {
         return Ok(false);
-    }
-    let encoded = match EncodedSignature::<MlDsa87>::try_from(packet.signature()) {
-        Ok(encoded) => encoded,
-        Err(_) => return Ok(false),
-    };
-    let signature = match Signature::<MlDsa87>::decode(&encoded) {
-        Some(signature) => signature,
-        None => return Ok(false),
     };
     let mu = compute_mu_reader_with_context(verifying_key, reader, context)?;
+    Ok(verifying_key.verify_mu(&mu, &signature))
+}
+
+/// A source reader that absorbs exactly the bytes returned by the inner reader.
+pub struct SignatureTeeReader<'a, 'b, R: Read, D: Update> {
+    source: &'a mut R,
+    digest: &'b mut D,
+}
+
+impl<'a, 'b, R: Read, D: Update> SignatureTeeReader<'a, 'b, R, D> {
+    pub fn new(source: &'a mut R, digest: &'b mut D) -> Self {
+        Self { source, digest }
+    }
+}
+
+impl<R: Read, D: Update> Read for SignatureTeeReader<'_, '_, R, D> {
+    fn read(&mut self, data: &mut [u8]) -> std::io::Result<usize> {
+        let accepted = self.source.read(data)?;
+        self.digest.update(&data[..accepted]);
+        Ok(accepted)
+    }
+}
+
+/// Run a consuming operation through the tee, then verify the exact bytes read.
+/// The original operation/I/O error is preserved outside the provider callback.
+pub fn verify_with_reader<'a, R: Read + 'a, F>(
+    verifying_key: &MlDsaVerifyingKey,
+    reader: &'a mut R,
+    packet: &DetachedSignature,
+    operation: F,
+) -> Result<bool>
+where
+    F: for<'b> FnOnce(&mut SignatureTeeReader<'a, 'b, R, Shake256>) -> Result<()>,
+{
+    let Some(signature) = packet_signature(verifying_key, packet)? else {
+        return Ok(false);
+    };
+    let mut operation_error: Option<Error> = None;
+    let mu_result = verifying_key.compute_mu(
+        |shake| {
+            let mut tee = SignatureTeeReader::new(reader, shake);
+            if let Err(error) = operation(&mut tee) {
+                operation_error = Some(error);
+                return Err(ml_dsa::Error::new());
+            }
+            Ok(())
+        },
+        SIGNATURE_CONTEXT,
+    );
+    if let Some(error) = operation_error {
+        return Err(error);
+    }
+    let mu = mu_result.map_err(|_| Error::crypto("external-mu computation failed"))?;
     Ok(verifying_key.verify_mu(&mu, &signature))
 }
 

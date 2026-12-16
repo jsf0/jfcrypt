@@ -885,3 +885,209 @@ fn encrypt_and_sign_supports_passphrase_xwing_and_base64() {
     );
     assert_cli_signature(&dir, "pass.sig", "pass.jfc");
 }
+
+fn prepare_signed_encryption(dir: &Path) {
+    setup_plaintext_and_signing_key(dir);
+    let output = run(
+        dir,
+        &["-e", "-k=k.key", "--signing-key=signer.key", "data.bin"],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn required_signature_verifies_before_plaintext_output_created() {
+    let (_tmp, dir) = temp();
+    prepare_signed_encryption(&dir);
+    let mut bad_signature = fs::read(dir.join("data.bin.jfc.sig")).unwrap();
+    bad_signature[100] ^= 1;
+    fs::write(dir.join("bad.sig"), bad_signature).unwrap();
+    let pin = signing_pin(&dir);
+    let output = run(
+        &dir,
+        &[
+            "-d",
+            "-k=k.key",
+            "data.bin.jfc",
+            "--require-signature",
+            "--signature=bad.sig",
+            "--verify-key=signer.pub",
+            &format!("--verify-key-fingerprint={pin}"),
+            "--output=forbidden.bin",
+        ],
+    );
+    assert!(!output.status.success());
+    assert!(!dir.join("forbidden.bin").exists());
+
+    let output = run(
+        &dir,
+        &[
+            "-d",
+            "-k=k.key",
+            "data.bin.jfc",
+            "--require-signature",
+            "--signature=data.bin.jfc.sig",
+            "--verify-key=signer.pub",
+            &format!("--verify-key-fingerprint={pin}"),
+            "--output=required.bin",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        fs::read(dir.join("required.bin")).unwrap(),
+        fs::read(dir.join("data.bin")).unwrap()
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(dir.join("required.bin"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+}
+
+#[test]
+fn required_signature_rejects_stdin_and_stdout() {
+    let (_tmp, dir) = temp();
+    prepare_signed_encryption(&dir);
+    let pin = signing_pin(&dir);
+    for extra in [[].as_slice(), ["--output=stdin.bin"].as_slice()] {
+        let pin_arg = format!("--verify-key-fingerprint={pin}");
+        let mut args = vec![
+            "-d",
+            "-k=k.key",
+            "--require-signature",
+            "--signature=data.bin.jfc.sig",
+            "--verify-key=signer.pub",
+            &pin_arg,
+        ];
+        args.extend_from_slice(extra);
+        let output = run(&dir, &args);
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert!(!dir.join("stdin.bin").exists());
+    }
+}
+
+#[test]
+fn missing_signature_or_trust_pin_fails_before_private_key_prompt() {
+    let (_tmp, dir) = temp();
+    prepare_signed_encryption(&dir);
+    let pin = signing_pin(&dir);
+    let output = run(
+        &dir,
+        &[
+            "-d",
+            "--privkey=missing-private.key",
+            "--output=must-not-exist.bin",
+            "data.bin.jfc",
+            "--require-signature",
+            "--signature=data.bin.jfc.sig",
+            "--verify-key=signer.pub",
+            &format!("--verify-key-fingerprint={pin}"),
+        ],
+    );
+    assert!(!output.status.success());
+    assert!(!dir.join("must-not-exist.bin").exists());
+
+    let output = run(
+        &dir,
+        &[
+            "-d",
+            "--privkey=missing-private.key",
+            "--output=must-not-exist.bin",
+            "data.bin.jfc",
+            "--require-signature",
+            "--signature=missing.sig",
+            "--verify-key=signer.pub",
+            &format!("--verify-key-fingerprint={pin}"),
+        ],
+    );
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("missing.sig"));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("missing-private.key"));
+
+    let output = run(
+        &dir,
+        &[
+            "-d",
+            "--privkey=missing-private.key",
+            "--output=must-not-exist.bin",
+            "data.bin.jfc",
+            "--require-signature",
+            "--signature=data.bin.jfc.sig",
+            "--verify-key=signer.pub",
+        ],
+    );
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("fingerprint"));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("missing-private.key"));
+}
+
+#[test]
+fn second_signature_or_gcm_failure_deletes_partial_plaintext() {
+    let (_tmp, dir) = temp();
+    prepare_signed_encryption(&dir);
+    let mut ciphertext = fs::read(dir.join("data.bin.jfc")).unwrap();
+    let last = ciphertext.len() - 2;
+    ciphertext[last] ^= 1;
+    fs::write(dir.join("gcm-failure.jfc"), ciphertext).unwrap();
+    let output = run(
+        &dir,
+        &[
+            "--detach-sign",
+            "gcm-failure.jfc",
+            "--signing-key=signer.key",
+            "--signature-output=gcm-failure.sig",
+        ],
+    );
+    assert!(output.status.success());
+
+    let output = run(
+        &dir,
+        &[
+            "-d",
+            "-k=k.key",
+            "gcm-failure.jfc",
+            "--require-signature",
+            "--signature=gcm-failure.sig",
+            "--verify-key=signer.pub",
+            &format!("--verify-key-fingerprint={}", signing_pin(&dir)),
+            "--output=gcm-failure.bin",
+        ],
+    );
+    assert!(!output.status.success());
+    assert!(!dir.join("gcm-failure.bin").exists());
+}
+
+#[test]
+fn legacy_decrypt_without_require_signature_is_unchanged() {
+    let (_tmp, dir) = temp();
+    prepare_signed_encryption(&dir);
+    let output = run(
+        &dir,
+        &["-d", "-k=k.key", "--output=legacy.bin", "data.bin.jfc"],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        fs::read(dir.join("legacy.bin")).unwrap(),
+        fs::read(dir.join("data.bin")).unwrap()
+    );
+}
