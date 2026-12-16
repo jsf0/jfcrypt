@@ -26,6 +26,10 @@ pub enum Error {
     InvalidPublicKey(String),
     #[error("jfcrypt: invalid private key{}", fmt_msg(.0))]
     InvalidPrivateKey(String),
+    #[error("jfcrypt: invalid signature packet{}", fmt_msg(.0))]
+    InvalidSignaturePacket(String),
+    #[error("jfcrypt: unsupported signature suite: 0x{0:04X}")]
+    UnsupportedSignatureSuite(u16),
     #[error("jfcrypt: key encapsulation failed{}", fmt_msg(.0))]
     KemFailed(String),
     /// A user-supplied fingerprint pin could not be parsed (fail closed).
@@ -81,6 +85,9 @@ impl Error {
     }
     pub fn invalid_private_key<S: Into<String>>(msg: S) -> Self {
         Error::InvalidPrivateKey(msg.into())
+    }
+    pub fn invalid_signature_packet<S: Into<String>>(msg: S) -> Self {
+        Error::InvalidSignaturePacket(msg.into())
     }
     pub fn kem_failed<S: Into<String>>(msg: S) -> Self {
         Error::KemFailed(msg.into())
