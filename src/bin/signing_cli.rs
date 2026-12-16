@@ -1,6 +1,7 @@
 //! Signing-key CLI operations.
 
 use jfcrypt::armor::{armor_decode, armor_encode, ArmorType, MAX_ARMORED_PACKET};
+use jfcrypt::keyring::Keyring;
 use jfcrypt::signature_format::{decode_detached_signature, DetachedSignature};
 use jfcrypt::signing::{
     decode_private_key, decode_public_key, decrypt_private_key, encode_private_key,
@@ -76,7 +77,7 @@ pub(crate) fn run_signing_keygen(
 
 const PRIVATE_KEY_FILE_CAP: usize = 1024 * 1024;
 
-fn read_capped_regular_file(
+pub(crate) fn read_capped_regular_file(
     path: &str,
     cap: usize,
 ) -> Result<Zeroizing<Vec<u8>>, Box<dyn std::error::Error>> {
@@ -140,6 +141,23 @@ pub(crate) fn write_detached_packet(
     Ok(())
 }
 
+pub(crate) fn run_detach_sign_with_key(
+    input_path: &str,
+    signing_key: &MlDsaSigningKey,
+    output_path: Option<&str>,
+    armored: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let output_path = output_path
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("{input_path}.{}", if armored { "asc" } else { "sig" }));
+    preflight_new_output(&output_path, "signature output")?;
+    let mut input = fs::File::open(input_path)?;
+    let packet = sign_reader(signing_key, &mut input)?;
+    write_detached_packet(&output_path, &packet, armored)?;
+    eprintln!("Detached signature: {output_path}");
+    Ok(())
+}
+
 pub(crate) fn run_detach_sign(
     input_path: &str,
     signing_key_path: &str,
@@ -147,33 +165,31 @@ pub(crate) fn run_detach_sign(
     armored: bool,
     passphrase_fd: Option<i32>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let output_path = output_path
-        .map(str::to_string)
-        .unwrap_or_else(|| format!("{input_path}.{}", if armored { "asc" } else { "sig" }));
-    preflight_new_output(&output_path, "signature output")?;
-
     let signing_key = load_signing_private_key(signing_key_path, passphrase_fd)?;
-    let mut input = fs::File::open(input_path)?;
-    let packet = sign_reader(&signing_key, &mut input)?;
-    write_detached_packet(&output_path, &packet, armored)?;
-    eprintln!("Detached signature: {output_path}");
-    Ok(())
+    run_detach_sign_with_key(input_path, &signing_key, output_path, armored)
 }
 
 const PUBLIC_KEY_FILE_CAP: usize = 8192;
 
-pub(crate) fn load_detached_verification(
+fn load_detached_packet(
     signature_path: &str,
-    verifying_key_path: &str,
-    pinned_fingerprint: &str,
-) -> Result<(DetachedSignature, MlDsaVerifyingKey), Box<dyn std::error::Error>> {
+) -> Result<DetachedSignature, Box<dyn std::error::Error>> {
     let armored_or_binary = read_capped_regular_file(signature_path, MAX_ARMORED_PACKET)?;
     let raw_packet = if armored_or_binary.starts_with(b"-----BEGIN JFCRYPT SIGNATURE-----") {
         armor_decode(ArmorType::Signature, &armored_or_binary)?
     } else {
         armored_or_binary.to_vec()
     };
-    let packet = decode_detached_signature(&raw_packet)?;
+    decode_detached_signature(&raw_packet)
+        .map_err(|error| -> Box<dyn std::error::Error> { Box::new(error) })
+}
+
+pub(crate) fn load_detached_verification(
+    signature_path: &str,
+    verifying_key_path: &str,
+    pinned_fingerprint: &str,
+) -> Result<(DetachedSignature, MlDsaVerifyingKey), Box<dyn std::error::Error>> {
+    let packet = load_detached_packet(signature_path)?;
 
     let public_der = read_capped_regular_file(verifying_key_path, PUBLIC_KEY_FILE_CAP)?;
     let public_key = decode_public_key(&public_der)?;
@@ -201,6 +217,22 @@ pub(crate) fn run_verify_detached(
     Ok(())
 }
 
+pub(crate) fn run_verify_detached_trusted(
+    signature_path: &str,
+    data_path: &str,
+    ring: &Keyring,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let packet = load_detached_packet(signature_path)?;
+    let public_key = ring.trusted_public_key(packet.key_id())?;
+    let mut data = fs::File::open(data_path)?;
+    if !verify_reader(&public_key, &mut data, &packet)? {
+        return Err("ML-DSA-87 signature verification failed".into());
+    }
+    eprintln!("Key ID: {}", signing_fingerprint(&public_key)?);
+    eprintln!("OK: ML-DSA-87 signature verified");
+    Ok(())
+}
+
 pub(crate) fn open_verified_ciphertext(
     data_path: &str,
     signature_path: &str,
@@ -209,6 +241,21 @@ pub(crate) fn open_verified_ciphertext(
 ) -> Result<(fs::File, DetachedSignature, MlDsaVerifyingKey), Box<dyn std::error::Error>> {
     let (packet, public_key) =
         load_detached_verification(signature_path, verifying_key_path, pinned_fingerprint)?;
+    let mut data = fs::File::open(data_path)?;
+    if !verify_reader(&public_key, &mut data, &packet)? {
+        return Err("ML-DSA-87 signature verification failed before decryption".into());
+    }
+    data.rewind()?;
+    Ok((data, packet, public_key))
+}
+
+pub(crate) fn open_verified_ciphertext_trusted(
+    data_path: &str,
+    signature_path: &str,
+    ring: &Keyring,
+) -> Result<(fs::File, DetachedSignature, MlDsaVerifyingKey), Box<dyn std::error::Error>> {
+    let packet = load_detached_packet(signature_path)?;
+    let public_key = ring.trusted_public_key(packet.key_id())?;
     let mut data = fs::File::open(data_path)?;
     if !verify_reader(&public_key, &mut data, &packet)? {
         return Err("ML-DSA-87 signature verification failed before decryption".into());

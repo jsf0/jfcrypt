@@ -29,6 +29,7 @@ pub mod decrypt;
 pub mod encrypt;
 pub mod errors;
 pub mod header;
+pub mod keyring;
 pub mod keysource;
 pub mod signature_format;
 pub mod signing;

@@ -21,6 +21,7 @@ use jfcrypt::{
 };
 
 const SEALED_EXT: &str = ".jfc";
+mod keyring_cli;
 mod signing_cli;
 const PASSPHRASE_ENV_VAR: &str = "JFCRYPT_PASSPHRASE";
 /// Upper bound on passphrase length accepted from `--pass-fd` (or any
@@ -70,6 +71,8 @@ struct CliOpts {
     verify_key_fingerprint: Option<String>,
     require_signature: bool,
     signature_file: Option<String>,
+    keyring_home: Option<String>,
+    local_user: Option<String>,
     positional: Vec<String>,
 }
 
@@ -137,6 +140,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             co.require_signature = true;
         } else if let Some(v) = arg.strip_prefix("--signature=") {
             co.signature_file = Some(v.to_string());
+        } else if let Some(v) = arg.strip_prefix("--jfcrypt-home=") {
+            co.keyring_home = Some(v.to_string());
+        } else if let Some(v) = arg.strip_prefix("--local-user=") {
+            co.local_user = Some(v.to_string());
+        } else if let Some(v) = arg.strip_prefix("-u=") {
+            co.local_user = Some(v.to_string());
         } else if let Some(v) = arg.strip_prefix("--output=") {
             co.output_file = Some(v.to_string());
         } else if let Some(v) = arg.strip_prefix("-o=") {
@@ -194,8 +203,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     .as_ref()
                     .map(|path| format!("{path}{SEALED_EXT}"))
             });
+            if co.signing_key_file.is_some() && co.local_user.is_some() {
+                return Err("--signing-key and --local-user are mutually exclusive".into());
+            }
+            let signing_requested = co.signing_key_file.is_some() || co.local_user.is_some();
             let mut signature_path: Option<String> = None;
-            let signing_key = if let Some(path) = &co.signing_key_file {
+            let signing_key = if signing_requested {
                 let resolved_signature = co
                     .signature_output
                     .clone()
@@ -211,10 +224,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     signing_cli::preflight_new_output(path, "ciphertext output")?;
                 }
                 signature_path = Some(resolved_signature);
-                Some(signing_cli::load_signing_private_key(
-                    path,
-                    co.passphrase_fd,
-                )?)
+                let key = if let Some(path) = &co.signing_key_file {
+                    signing_cli::load_signing_private_key(path, co.passphrase_fd)?
+                } else {
+                    keyring_cli::selected_private_key(&co)?
+                        .ok_or("--local-user did not select a private signing key")?
+                };
+                Some(key)
             } else {
                 if co.signature_output.is_some() || co.signature_armor {
                     return Err("signature options require --signing-key for encryption".into());
@@ -276,14 +292,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     .signature_file
                     .as_deref()
                     .ok_or("--require-signature requires --signature=PATH")?;
-                let verifying_key = co
-                    .verify_key_file
-                    .as_deref()
-                    .ok_or("--require-signature currently requires --verify-key=PATH")?;
-                let fingerprint = co
-                    .verify_key_fingerprint
-                    .as_deref()
-                    .ok_or("--require-signature requires a full --verify-key-fingerprint")?;
                 let input = input_file.as_deref().expect("one required positional path");
                 let output = co
                     .output_file
@@ -293,12 +301,22 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     output.ok_or("cannot determine plaintext output name; use --output=PATH")?;
                 signing_cli::preflight_new_output(&output, "plaintext output")?;
 
-                let (mut data, packet, public_key) = signing_cli::open_verified_ciphertext(
-                    input,
-                    signature,
-                    verifying_key,
-                    fingerprint,
-                )?;
+                let (mut data, packet, public_key) = match (
+                    co.verify_key_file.as_deref(),
+                    co.verify_key_fingerprint.as_deref(),
+                ) {
+                    (Some(verifying_key), Some(fingerprint)) => signing_cli::open_verified_ciphertext(
+                        input,
+                        signature,
+                        verifying_key,
+                        fingerprint,
+                    )?,
+                    (None, None) => {
+                        let ring = keyring_cli::keyring(&co)?;
+                        signing_cli::open_verified_ciphertext_trusted(input, signature, &ring)?
+                    }
+                    _ => return Err("explicit verification requires both --verify-key and --verify-key-fingerprint".into()),
+                };
                 let mut key = acquire_decrypt_key(&co)?;
                 let mut destination = create_output_file(&output, false)
                     .map_err(|error| format!("failed to create output file: {error}"))?;
@@ -362,17 +380,28 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             if co.positional.len() != 1 {
                 return Err("--detach-sign requires exactly one ciphertext path".into());
             }
-            let signing_key = co
-                .signing_key_file
-                .as_deref()
-                .ok_or("--detach-sign requires --signing-key=PATH")?;
-            signing_cli::run_detach_sign(
-                &co.positional[0],
-                signing_key,
-                co.signature_output.as_deref(),
-                co.use_base64 || co.signature_armor,
-                co.passphrase_fd,
-            )?;
+            if co.signing_key_file.is_some() && co.local_user.is_some() {
+                return Err("--signing-key and --local-user are mutually exclusive".into());
+            }
+            if let Some(path) = co.signing_key_file.as_deref() {
+                signing_cli::run_detach_sign(
+                    &co.positional[0],
+                    path,
+                    co.signature_output.as_deref(),
+                    co.use_base64 || co.signature_armor,
+                    co.passphrase_fd,
+                )?;
+            } else {
+                let signing_key = keyring_cli::selected_private_key(&co)?.ok_or(
+                    "--detach-sign requires --signing-key, --local-user, or a default-key",
+                )?;
+                signing_cli::run_detach_sign_with_key(
+                    &co.positional[0],
+                    &signing_key,
+                    co.signature_output.as_deref(),
+                    co.use_base64 || co.signature_armor,
+                )?;
+            }
         }
         "--verify-signature" => {
             if co.positional.len() != 2 {
@@ -381,20 +410,42 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             if co.output_file.is_some() {
                 return Err("--verify-signature does not create output files".into());
             }
-            let verifying_key = co
-                .verify_key_file
-                .as_deref()
-                .ok_or("--verify-signature requires --verify-key=PATH")?;
-            let fingerprint = co
-                .verify_key_fingerprint
-                .as_deref()
-                .ok_or("--verify-signature requires a full --verify-key-fingerprint")?;
-            signing_cli::run_verify_detached(
-                &co.positional[0],
-                &co.positional[1],
-                verifying_key,
-                fingerprint,
-            )?;
+            match (
+                co.verify_key_file.as_deref(),
+                co.verify_key_fingerprint.as_deref(),
+            ) {
+                (Some(verifying_key), Some(fingerprint)) => signing_cli::run_verify_detached(
+                    &co.positional[0],
+                    &co.positional[1],
+                    verifying_key,
+                    fingerprint,
+                )?,
+                (None, None) => {
+                    let ring = keyring_cli::keyring(&co)?;
+                    signing_cli::run_verify_detached_trusted(
+                        &co.positional[0],
+                        &co.positional[1],
+                        &ring,
+                    )?;
+                }
+                _ => return Err(
+                    "explicit verification requires both --verify-key and --verify-key-fingerprint"
+                        .into(),
+                ),
+            }
+        }
+        "--generate-key"
+        | "--import"
+        | "--export"
+        | "--export-secret-key"
+        | "--list-keys"
+        | "--list-secret-keys"
+        | "--fingerprint"
+        | "--trust-key"
+        | "--untrust-key"
+        | "--delete-key"
+        | "--delete-secret-key" => {
+            keyring_cli::run_command(&command, &co, &opts)?;
         }
         "--help" | "-h" => {
             print_usage();
