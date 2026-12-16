@@ -156,6 +156,69 @@ trailer. Separate tests proved that pathname replacement cannot change an
 already-open artifact and that same-inode substitution with different valid
 AEAD ciphertext fails the second signature check.
 
+## Operational rollout (Task 14)
+
+The staged package was installed with `make DESTDIR=... PREFIX=/usr install`,
+its man page passed `mandoc -T lint`, and the staged binary passed all 13
+signature v1 probes before any production change. The protected signing key was
+then generated independently of the X-Wing key with a random 48-byte passphrase
+supplied by fd. Private key and passphrase files are mode `0600`; the full SPKI
+fingerprint is independently recorded in
+`/home/joe/backups/keys/hermes-backup-signing.fingerprint`.
+
+### Real backup/restore drill
+
+A candidate of the actual backup script produced a **5,235,269,416-byte**
+X-Wing ciphertext and detached signature. Full staged-binary bound restores
+passed for detached, attached binary, and attached armored forms. Every restored
+`tar.gz` validated with `tar tzf` and had SHA-256:
+
+```text
+3be10e8daa959bbbe4f64743227f1a22041deb940cca9b3052efb965c4d1ef8b
+```
+
+The drill also confirmed:
+
+- Missing signature, tampered ciphertext, imported-but-untrusted key, and
+  substituted verification key all failed without plaintext output.
+- A second protected ML-DSA key signed the same backup; old and new verification
+  keys were both explicitly trusted, and a keyring-based bound restore of the
+  rotated signature matched the reference digest.
+- An unsigned legacy ciphertext remained readable and was explicitly identified
+  as lacking creator authentication.
+
+Only after those results, `sudo -n make install` installed the validated binary
+and documentation under `/usr/local`. The installed binary passed all 13
+signature v1 probes again.
+
+### Live service changes
+
+`/home/joe/.local/bin/hermes-backup` now:
+
+- Uses `/usr/local/bin/jfcrypt` with the unchanged X-Wing public key and pin.
+- Uses the separate protected ML-DSA key, verification SPKI, random passphrase
+  on fd 3, and full signing fingerprint pin.
+- Emits `<backup>.jfc` and `<backup>.jfc.sig`, self-verifies the detached
+  signature, cleans both on failure, and applies retention to both.
+- Leaves the cold X-Wing private-key arrangement and weekly timer unchanged.
+
+The service unit description was updated and systemd was reloaded. A real
+`systemctl --user start hermes-backup.service` completed with `Result=success`
+and produced `/home/joe/backups/hermes-backup-2026-12-16-091919.tar.gz.jfc`
+(**5,235,251,019 bytes**) plus a **4,705-byte** detached signature. Independent
+production verification reported `OK: ML-DSA-87 signature verified`. The prior
+unsigned production backup also authenticated **4,976 segments /
+5,217,384,870 bytes** through `--verify-aead`, proving legacy readability. The
+timer remains enabled. `/home/joe/backups/RESTORE.md` now contains the custody,
+bound-restore, offline-pin, attached, legacy, and rotation procedures.
+
+Detached signatures cover exact ciphertext bytes, including any original
+`.jfc` base64 representation. Attached signatures cover the embedded `.jfc`
+payload, not the outer envelope or its armor. Native JFCRYPT armor is not
+OpenPGP. Local trust-store compromise remains an endpoint-policy risk; retain
+the independently pinned offline recovery path. Unsigned legacy backups lack
+creator authentication even though their AEAD integrity remains useful.
+
 ## Decision and remaining limitations
 
 The planned implementation and release gates are complete. This is a validated
