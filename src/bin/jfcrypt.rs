@@ -66,6 +66,8 @@ struct CliOpts {
     signing_key_file: Option<String>,
     signature_output: Option<String>,
     signature_armor: bool,
+    verify_key_file: Option<String>,
+    verify_key_fingerprint: Option<String>,
     positional: Vec<String>,
 }
 
@@ -125,6 +127,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             co.signing_key_file = Some(v.to_string());
         } else if arg == "--signature-armor" {
             co.signature_armor = true;
+        } else if let Some(v) = arg.strip_prefix("--verify-key=") {
+            co.verify_key_file = Some(v.to_string());
+        } else if let Some(v) = arg.strip_prefix("--verify-key-fingerprint=") {
+            co.verify_key_fingerprint = Some(v.to_string());
         } else if let Some(v) = arg.strip_prefix("--output=") {
             co.output_file = Some(v.to_string());
         } else if let Some(v) = arg.strip_prefix("-o=") {
@@ -244,6 +250,28 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 co.signature_output.as_deref(),
                 co.use_base64 || co.signature_armor,
                 co.passphrase_fd,
+            )?;
+        }
+        "--verify-signature" => {
+            if co.positional.len() != 2 {
+                return Err("--verify-signature requires SIG and DATA paths".into());
+            }
+            if co.output_file.is_some() {
+                return Err("--verify-signature does not create output files".into());
+            }
+            let verifying_key = co
+                .verify_key_file
+                .as_deref()
+                .ok_or("--verify-signature requires --verify-key=PATH")?;
+            let fingerprint = co
+                .verify_key_fingerprint
+                .as_deref()
+                .ok_or("--verify-signature requires a full --verify-key-fingerprint")?;
+            signing_cli::run_verify_detached(
+                &co.positional[0],
+                &co.positional[1],
+                verifying_key,
+                fingerprint,
             )?;
         }
         "--help" | "-h" => {

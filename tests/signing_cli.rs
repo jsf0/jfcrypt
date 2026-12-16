@@ -1,8 +1,8 @@
 use jfcrypt::armor::{armor_decode, ArmorType};
-use jfcrypt::signature_format::read_detached_signature;
+use jfcrypt::signature_format::{read_detached_signature, DetachedSignature, SignatureSuite};
 use jfcrypt::signing::{
-    decode_private_key, decode_public_key, decrypt_private_key, signing_fingerprint, verify_reader,
-    verifying_key,
+    compute_mu_parts, decode_private_key, decode_public_key, decrypt_private_key,
+    signing_fingerprint, signing_key_id, verify_reader, verifying_key,
 };
 use std::fs;
 use std::io::Cursor;
@@ -353,4 +353,203 @@ fn detach_sign_refuses_existing_and_symlink_outputs() {
             b"target sentinel"
         );
     }
+}
+
+fn signing_pin(dir: &Path) -> String {
+    let public = fs::read(dir.join("signer.pub")).unwrap();
+    signing_fingerprint(&decode_public_key(&public).unwrap()).unwrap()
+}
+
+fn prepare_detached(dir: &Path) {
+    setup_ciphertext_and_signing_key(dir);
+    assert!(run(
+        dir,
+        &["--detach-sign", "data.bin.jfc", "--signing-key=signer.key"]
+    )
+    .status
+    .success());
+    assert!(run(
+        dir,
+        &[
+            "--detach-sign",
+            "data.bin.jfc",
+            "--signing-key=signer.key",
+            "--signature-output=detached.asc",
+            "--signature-armor",
+        ],
+    )
+    .status
+    .success());
+}
+
+#[test]
+fn verify_signature_accepts_binary_and_armored_packets() {
+    let (_tmp, dir) = temp();
+    prepare_detached(&dir);
+    let pin = signing_pin(&dir);
+    for signature in ["data.bin.jfc.sig", "detached.asc"] {
+        let output = run(
+            &dir,
+            &[
+                "--verify-signature",
+                signature,
+                "data.bin.jfc",
+                "--verify-key=signer.pub",
+                &format!("--verify-key-fingerprint={pin}"),
+            ],
+        );
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(&format!("Key ID: {pin}")));
+        assert!(stderr.contains("OK: ML-DSA-87 signature verified"));
+    }
+}
+
+#[test]
+fn verify_signature_requires_pin_and_rejects_wrong_trust_or_key_id() {
+    let (_tmp, dir) = temp();
+    prepare_detached(&dir);
+    let output = run(
+        &dir,
+        &[
+            "--verify-signature",
+            "data.bin.jfc.sig",
+            "data.bin.jfc",
+            "--verify-key=signer.pub",
+        ],
+    );
+    assert!(!output.status.success());
+
+    let output = run(
+        &dir,
+        &[
+            "--verify-signature",
+            "data.bin.jfc.sig",
+            "data.bin.jfc",
+            "--verify-key=signer.pub",
+            "--verify-key-fingerprint=abcd",
+        ],
+    );
+    assert!(!output.status.success());
+
+    assert!(run(&dir, &["--signing-keygen", "other", "--no-passphrase"])
+        .status
+        .success());
+    let other_public = fs::read(dir.join("other.pub")).unwrap();
+    let other_pin = signing_fingerprint(&decode_public_key(&other_public).unwrap()).unwrap();
+    let output = run(
+        &dir,
+        &[
+            "--verify-signature",
+            "data.bin.jfc.sig",
+            "data.bin.jfc",
+            "--verify-key=other.pub",
+            &format!("--verify-key-fingerprint={other_pin}"),
+        ],
+    );
+    assert!(!output.status.success());
+
+    let original = fs::read(dir.join("data.bin.jfc.sig")).unwrap();
+    let packet = read_detached_signature(&mut Cursor::new(&original)).unwrap();
+    let mut wrong_id = *packet.key_id();
+    wrong_id[0] ^= 1;
+    let wrong_packet = DetachedSignature::new(
+        SignatureSuite::MlDsa87,
+        wrong_id,
+        packet.signature().to_vec(),
+    )
+    .unwrap();
+    fs::write(dir.join("wrong-id.sig"), wrong_packet.encode()).unwrap();
+    let output = run(
+        &dir,
+        &[
+            "--verify-signature",
+            "wrong-id.sig",
+            "data.bin.jfc",
+            "--verify-key=signer.pub",
+            &format!("--verify-key-fingerprint={}", signing_pin(&dir)),
+        ],
+    );
+    assert!(!output.status.success());
+}
+
+#[test]
+fn verify_signature_rejects_wrong_context_and_artifact_mutations() {
+    let (_tmp, dir) = temp();
+    prepare_detached(&dir);
+    let pin = signing_pin(&dir);
+    let private = fs::read(dir.join("signer.key")).unwrap();
+    let public = fs::read(dir.join("signer.pub")).unwrap();
+    let sk = decode_private_key(&private).unwrap();
+    let vk = decode_public_key(&public).unwrap();
+    let ciphertext = fs::read(dir.join("data.bin.jfc")).unwrap();
+    let mu = compute_mu_parts(&vk, &[&ciphertext], b"wrong context").unwrap();
+    let wrong_context = sk.expanded_key().sign_mu_deterministic(&mu);
+    let packet = DetachedSignature::new(
+        SignatureSuite::MlDsa87,
+        signing_key_id(&vk).unwrap(),
+        wrong_context.encode().to_vec(),
+    )
+    .unwrap();
+    fs::write(dir.join("wrong-context.sig"), packet.encode()).unwrap();
+
+    let mut bad_ciphertext = ciphertext.clone();
+    bad_ciphertext[100] ^= 1;
+    fs::write(dir.join("tampered.jfc"), bad_ciphertext).unwrap();
+    let mut bad_signature = fs::read(dir.join("data.bin.jfc.sig")).unwrap();
+    let last = bad_signature.len() - 1;
+    bad_signature[last] ^= 1;
+    fs::write(dir.join("bad-signature.sig"), bad_signature).unwrap();
+    let original = fs::read(dir.join("data.bin.jfc.sig")).unwrap();
+    fs::write(dir.join("truncated.sig"), &original[..original.len() - 1]).unwrap();
+    let mut appended = original.clone();
+    appended.push(0);
+    fs::write(dir.join("appended.sig"), appended).unwrap();
+
+    for (signature, data) in [
+        ("wrong-context.sig", "data.bin.jfc"),
+        ("data.bin.jfc.sig", "tampered.jfc"),
+        ("bad-signature.sig", "data.bin.jfc"),
+        ("truncated.sig", "data.bin.jfc"),
+        ("appended.sig", "data.bin.jfc"),
+    ] {
+        let output = run(
+            &dir,
+            &[
+                "--verify-signature",
+                signature,
+                data,
+                "--verify-key=signer.pub",
+                &format!("--verify-key-fingerprint={pin}"),
+            ],
+        );
+        assert!(
+            !output.status.success(),
+            "{signature} unexpectedly verified"
+        );
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("OK:"));
+    }
+}
+
+#[test]
+fn verify_signature_never_creates_an_output_file() {
+    let (_tmp, dir) = temp();
+    prepare_detached(&dir);
+    let output = run(
+        &dir,
+        &[
+            "--verify-signature",
+            "data.bin.jfc.sig",
+            "data.bin.jfc",
+            "--verify-key=signer.pub",
+            &format!("--verify-key-fingerprint={}", signing_pin(&dir)),
+            "--output=forbidden.out",
+        ],
+    );
+    assert!(!output.status.success());
+    assert!(!dir.join("forbidden.out").exists());
 }

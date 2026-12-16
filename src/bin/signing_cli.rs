@@ -1,10 +1,11 @@
 //! Signing-key CLI operations.
 
-use jfcrypt::armor::{armor_encode, ArmorType};
+use jfcrypt::armor::{armor_decode, armor_encode, ArmorType, MAX_ARMORED_PACKET};
+use jfcrypt::signature_format::decode_detached_signature;
 use jfcrypt::signing::{
-    decode_private_key, decrypt_private_key, encode_private_key, encode_public_key,
-    generate_signing_key, protect_private_key, sign_reader, signing_fingerprint, verifying_key,
-    MlDsaSigningKey,
+    decode_private_key, decode_public_key, decrypt_private_key, encode_private_key,
+    encode_public_key, generate_signing_key, protect_private_key, sign_reader, signing_fingerprint,
+    signing_key_id, verify_reader, verify_signing_fingerprint, verifying_key, MlDsaSigningKey,
 };
 use jfcrypt::{Format, Options};
 use std::fs;
@@ -137,5 +138,37 @@ pub(crate) fn run_detach_sign(
     };
     write_file_mode(&output_path, 0o666, |file| file.write_all(&encoded))?;
     eprintln!("Detached signature: {output_path}");
+    Ok(())
+}
+
+const PUBLIC_KEY_FILE_CAP: usize = 8192;
+
+pub(crate) fn run_verify_detached(
+    signature_path: &str,
+    data_path: &str,
+    verifying_key_path: &str,
+    pinned_fingerprint: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let armored_or_binary = read_capped_regular_file(signature_path, MAX_ARMORED_PACKET)?;
+    let raw_packet = if armored_or_binary.starts_with(b"-----BEGIN JFCRYPT SIGNATURE-----") {
+        armor_decode(ArmorType::Signature, &armored_or_binary)?
+    } else {
+        armored_or_binary.to_vec()
+    };
+    let packet = decode_detached_signature(&raw_packet)?;
+
+    let public_der = read_capped_regular_file(verifying_key_path, PUBLIC_KEY_FILE_CAP)?;
+    let public_key = decode_public_key(&public_der)?;
+    verify_signing_fingerprint(&public_key, pinned_fingerprint)?;
+    if packet.key_id() != &signing_key_id(&public_key)? {
+        return Err("signature packet key ID does not match the pinned verification key".into());
+    }
+
+    let mut data = fs::File::open(data_path)?;
+    if !verify_reader(&public_key, &mut data, &packet)? {
+        return Err("ML-DSA-87 signature verification failed".into());
+    }
+    eprintln!("Key ID: {}", signing_fingerprint(&public_key)?);
+    eprintln!("OK: ML-DSA-87 signature verified");
     Ok(())
 }
