@@ -434,6 +434,57 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             if co.output_file.is_some() {
                 return Err("--output cannot be used with --verify (verify writes nothing)".into());
             }
+            if co.positional.len() > 2 {
+                return Err("--verify accepts ATTACHED, SIG DATA, or one legacy AEAD file".into());
+            }
+            if co.positional.len() == 2 {
+                match (co.verify_key_file.as_deref(), co.verify_key_fingerprint.as_deref()) {
+                    (Some(key), Some(pin)) => signing_cli::run_verify_detached(
+                        &co.positional[0],
+                        &co.positional[1],
+                        key,
+                        pin,
+                    )?,
+                    (None, None) => {
+                        let ring = keyring_cli::keyring(&co)?;
+                        signing_cli::run_verify_detached_trusted(
+                            &co.positional[0],
+                            &co.positional[1],
+                            &ring,
+                        )?;
+                    }
+                    _ => return Err("explicit verification requires both --verify-key and --verify-key-fingerprint".into()),
+                }
+            } else if co.positional.len() == 1
+                && signing_cli::is_detached_signature_path(&co.positional[0])
+            {
+                return Err("detached --verify requires SIGNATURE and DATA paths".into());
+            } else if co.positional.len() == 1
+                && signing_cli::is_attached_container_path(&co.positional[0])
+            {
+                match (co.verify_key_file.as_deref(), co.verify_key_fingerprint.as_deref()) {
+                    (Some(key), Some(pin)) => signing_cli::run_verify_attached(
+                        &co.positional[0],
+                        key,
+                        pin,
+                    )?,
+                    (None, None) => {
+                        let ring = keyring_cli::keyring(&co)?;
+                        signing_cli::run_verify_attached_trusted(&co.positional[0], &ring)?;
+                    }
+                    _ => return Err("explicit verification requires both --verify-key and --verify-key-fingerprint".into()),
+                }
+            } else {
+                run_verify(&co)?;
+            }
+        }
+        "--verify-aead" => {
+            if co.positional.len() > 1 {
+                return Err("--verify-aead accepts at most one file".into());
+            }
+            if co.output_file.is_some() {
+                return Err("--verify-aead writes no output".into());
+            }
             run_verify(&co)?;
         }
         "--info" => {
@@ -1222,17 +1273,34 @@ USAGE:
 
 COMMANDS:
     --encrypt, -e       Encrypt (file or STDIN)
-    --decrypt, -d       Decrypt (file or STDIN)
-    --verify, -V        Verify integrity: authenticate every segment
-                        without writing any output (file or STDIN)
+    --decrypt, -d       Decrypt; attached containers are signature-verified
+    --verify, -V        Verify ATTACHED, SIG DATA, or legacy AEAD input
+    --verify-aead       Explicit legacy whole-file AEAD verification
+    --verify-signature  Verify ATTACHED or SIG DATA with signature trust
+    --detach-sign FILE  Write FILE.sig (or FILE.asc with -a)
+    --sign FILE         Write attached FILE.signed (or .signed.asc with -a)
     --info              Show header info (file or STDIN)
     --keygen [name]     Generate an X-Wing hybrid KEM keypair
+    --signing-keygen    Generate standalone ML-DSA-87 signing keys
+    --generate-key      Generate a protected keyring signing key
+    --import FILE       Import a signing public/private key (untrusted)
+    --trust-key FP      Explicitly trust a full 128-hex fingerprint
+    --untrust-key FP    Revoke local signing trust
+    --list-keys         List signing keys and trust
+    --list-secret-keys  List fingerprints with private material
+    --export FP         Export a public signing key
+    --export-secret-key FP
+                        Export a protected private signing key
+    --delete-key FP     Delete public/trust state (never implicit secret deletion)
+    --delete-secret-key FP
+                        Explicitly delete private signing material
     --help, -h          Show this help message
     --version, -v       Show version information
 
 OPTIONS:
     --base64, -b              Use base64 encoding (text-safe but 33% larger)
-    --armor, -a               Alias for --base64
+    --armor, -a               Alias for --base64; standalone signing armor
+    --signature-armor         Armor detached/attached signature output only
     --memory=SIZE, -m=SIZE    Argon2 memory cost (default: 1G)
                               Accepts: 64M, 256M, 1G, or "auto"
     --iterations=N, -i=N      Argon2 iterations (default: 3)
@@ -1241,8 +1309,18 @@ OPTIONS:
     --pubkey-fingerprint=FP   Require the --pubkey key to have fingerprint FP
                               (as printed by --keygen); mismatch aborts
     --privkey=PATH            Decrypt with a hybrid private key (from --keygen)
+    --signing-key=PATH        Standalone protected ML-DSA private key
+    --local-user=FP, -u=FP    Select a keyring signing key by full fingerprint
+    --verify-key=PATH         Offline SPKI verification key
+    --verify-key-fingerprint=FP
+                              Full 128-hex pin for --verify-key (required)
+    --signature-output=PATH   Detached signature destination
+    --signed-output=PATH      Attached signature destination during encryption
+    --require-signature       Bound detached verification to decryption
+    --signature=PATH          Detached signature for --require-signature
+    --jfcrypt-home=PATH       Override JFCRYPT_HOME (~/.config/jfcrypt default)
     --output=PATH, -o=PATH    Output file (overrides auto-naming)
-    --no-passphrase           Skip passphrase encryption of private key (--keygen only)
+    --no-passphrase           Skip private-key passphrase only where supported
     --passphrase-fd=N         Read passphrase from file descriptor N
     --pass-fd=N               (same as --passphrase-fd)
     --completions SHELL       Print shell completions (bash, zsh, fish)
@@ -1297,6 +1375,27 @@ EXAMPLES:
     # Read passphrase from a pipe (avoids shell history)
     echo -n "secret" | jfcrypt -e --pass-fd=0 backup.tar
 
+    # Create standalone ML-DSA-87 keys and a detached ciphertext signature
+    jfcrypt --signing-keygen backup-signing
+    jfcrypt --detach-sign backup.tar.jfc --signing-key=backup-signing.key
+
+    # Import, explicitly trust, then verify with keyring key-ID lookup
+    jfcrypt --import backup-signing.pub
+    jfcrypt --trust-key FULL_128_HEX_SPKI_SHA512
+    jfcrypt --verify backup.tar.jfc.sig backup.tar.jfc
+
+    # Create an attached signed envelope during encryption
+    jfcrypt -e backup.tar --signing-key=backup-signing.key \
+        --signed-output=backup.tar.jfc.signed
+
+    # Bound detached restore: no plaintext before two signature checks
+    jfcrypt -d backup.tar.jfc --require-signature \
+        --signature=backup.tar.jfc.sig --output=backup.tar
+
+    # Offline verification without keyring trust
+    jfcrypt --verify backup.tar.jfc.signed \
+        --verify-key=backup-signing.pub --verify-key-fingerprint=FULL_128_HEX_SPKI_SHA512
+
 SECURITY:
     - AES-256-GCM with 1MB segments (Tink Streaming AEAD)
     - Passphrase key derivation using Argon2id
@@ -1309,6 +1408,11 @@ SECURITY:
     - --pubkey-fingerprint pins the expected key: a substituted key file
       aborts encryption instead of encrypting to the attacker's key
     - Public key files (.pub) are not authenticated -- verify fingerprints
+    - ML-DSA-87 signing keys are independent of X-Wing encryption keys;
+      importing a signer never grants trust, and attached restores always verify
+    - Signature-required file restores verify before plaintext creation and
+      verify the exact consumed ciphertext again before accepting output
+    - Native JFCRYPT armor is not OpenPGP armor; gpg cannot verify it
 
 "#;
     eprint!("{}", usage);
@@ -1319,8 +1423,8 @@ _jfcrypt() {
     local cur prev words cword
     _init_completion || return
 
-    local commands="--encrypt -e --decrypt -d --verify -V --info --keygen --help -h --version -v"
-    local opts="--base64 -b --armor -a --memory= -m= --iterations= -i= --keyfile= -k= --pubkey= --pubkey-fingerprint= --privkey= --output= -o= --no-passphrase --passphrase-fd= --pass-fd= --completions --man"
+    local commands="--encrypt -e --decrypt -d --verify -V --verify-aead --verify-signature --detach-sign --sign --info --keygen --signing-keygen --generate-key --import --export --export-secret-key --list-keys --list-secret-keys --fingerprint --trust-key --untrust-key --delete-key --delete-secret-key --help -h --version -v"
+    local opts="--base64 -b --armor -a --signature-armor --memory= -m= --iterations= -i= --keyfile= -k= --pubkey= --pubkey-fingerprint= --privkey= --signing-key= --local-user= -u= --verify-key= --verify-key-fingerprint= --signature-output= --signed-output= --require-signature --signature= --jfcrypt-home= --output= -o= --no-passphrase --passphrase-fd= --pass-fd= --completions --man"
 
     case "$prev" in
         --completions)
@@ -1330,7 +1434,7 @@ _jfcrypt() {
     esac
 
     case "$cur" in
-        --keyfile=*|--pubkey=*|--pubkey-fingerprint=*|--privkey=*|--output=*|-k=*|-o=*)
+        --keyfile=*|--pubkey=*|--pubkey-fingerprint=*|--privkey=*|--signing-key=*|--local-user=*|--verify-key=*|--verify-key-fingerprint=*|--signature-output=*|--signed-output=*|--signature=*|--jfcrypt-home=*|--output=*|-k=*|-o=*|-u=*)
             local prefix="${cur%%=*}="
             local path="${cur#*=}"
             COMPREPLY=( $(compgen -f -- "$path") )
@@ -1366,10 +1470,26 @@ _jfcrypt() {
         '-e[Encrypt (file or STDIN)]'
         '--decrypt[Decrypt (file or STDIN)]'
         '-d[Decrypt (file or STDIN)]'
-        '--verify[Verify integrity without writing output]'
-        '-V[Verify integrity without writing output]'
+        '--verify[Verify attached, detached, or legacy AEAD input]'
+        '-V[Verify attached, detached, or legacy AEAD input]'
+        '--verify-aead[Explicit legacy AEAD verification]'
+        '--verify-signature[Verify attached or detached signature]'
+        '--detach-sign[Create detached ML-DSA signature]'
+        '--sign[Create attached signed ciphertext]'
         '--info[Show header info]'
         '--keygen[Generate hybrid X25519+ML-KEM-768 keypair]'
+        '--signing-keygen[Generate standalone ML-DSA-87 keypair]'
+        '--generate-key[Generate protected keyring signing key]'
+        '--import[Import a signing key as untrusted]'
+        '--trust-key[Trust a full signing fingerprint]'
+        '--untrust-key[Revoke signing trust]'
+        '--list-keys[List signing keys]'
+        '--list-secret-keys[List private signing fingerprints]'
+        '--export[Export public signing key]'
+        '--export-secret-key[Export protected private signing key]'
+        '--delete-key[Delete public/trust state]'
+        '--delete-secret-key[Delete private signing key]'
+        '--fingerprint[List signing fingerprints]'
         '--help[Show help]'
         '-h[Show help]'
         '--version[Show version]'
@@ -1380,6 +1500,7 @@ _jfcrypt() {
         '-b[Use base64 encoding]'
         '--armor[Alias for --base64]'
         '-a[Alias for --base64]'
+        '--signature-armor[Armor signature or attached envelope]'
         '--memory=[Argon2 memory cost]:size:(auto 64M 256M 512M 1G 2G)'
         '-m=[Argon2 memory cost]:size:(auto 64M 256M 512M 1G 2G)'
         '--iterations=[Argon2 iterations]:n:'
@@ -1389,6 +1510,16 @@ _jfcrypt() {
         '--pubkey=[Hybrid public key]:file:_files'
         '--pubkey-fingerprint=[Required public key fingerprint (aborts on mismatch)]'
         '--privkey=[Hybrid private key]:file:_files'
+        '--signing-key=[Standalone ML-DSA private key]:file:_files'
+        '--local-user=[Keyring signing fingerprint]'
+        '-u=[Keyring signing fingerprint]'
+        '--verify-key=[Offline SPKI verification key]:file:_files'
+        '--verify-key-fingerprint=[Full 128-hex verification pin]'
+        '--signature-output=[Detached signature output]:file:_files'
+        '--signed-output=[Attached signature output]:file:_files'
+        '--require-signature[Require bound detached verification]'
+        '--signature=[Detached signature for bound restore]:file:_files'
+        '--jfcrypt-home=[Keyring root]:directory:_files'
         '--output=[Output file]:file:_files'
         '-o=[Output file]:file:_files'
         '--no-passphrase[Skip passphrase on --keygen]'
@@ -1404,7 +1535,23 @@ _jfcrypt "$@"
 const FISH_COMPLETION: &str = r#"# fish completion for jfcrypt
 complete -c jfcrypt -n '__fish_use_subcommand' -l encrypt -s e -d 'Encrypt (file or STDIN)'
 complete -c jfcrypt -n '__fish_use_subcommand' -l decrypt -s d -d 'Decrypt (file or STDIN)'
-complete -c jfcrypt -n '__fish_use_subcommand' -l verify -s V -d 'Verify integrity without writing output'
+complete -c jfcrypt -n '__fish_use_subcommand' -l verify -s V -d 'Verify attached, detached, or legacy AEAD input'
+complete -c jfcrypt -n '__fish_use_subcommand' -l verify-aead -d 'Explicit legacy AEAD verification'
+complete -c jfcrypt -n '__fish_use_subcommand' -l verify-signature -d 'Verify signature'
+complete -c jfcrypt -n '__fish_use_subcommand' -l detach-sign -d 'Create detached ML-DSA signature'
+complete -c jfcrypt -n '__fish_use_subcommand' -l sign -d 'Create attached signed ciphertext'
+complete -c jfcrypt -n '__fish_use_subcommand' -l signing-keygen -d 'Generate standalone ML-DSA keypair'
+complete -c jfcrypt -n '__fish_use_subcommand' -l generate-key -d 'Generate keyring signing key'
+complete -c jfcrypt -n '__fish_use_subcommand' -l import -d 'Import signing key as untrusted' -r
+complete -c jfcrypt -n '__fish_use_subcommand' -l trust-key -d 'Trust signing fingerprint'
+complete -c jfcrypt -n '__fish_use_subcommand' -l untrust-key -d 'Revoke signing trust'
+complete -c jfcrypt -n '__fish_use_subcommand' -l list-keys -d 'List signing keys'
+complete -c jfcrypt -n '__fish_use_subcommand' -l list-secret-keys -d 'List private signing fingerprints'
+complete -c jfcrypt -n '__fish_use_subcommand' -l export -d 'Export public signing key'
+complete -c jfcrypt -n '__fish_use_subcommand' -l export-secret-key -d 'Export protected private key'
+complete -c jfcrypt -n '__fish_use_subcommand' -l delete-key -d 'Delete public/trust state'
+complete -c jfcrypt -n '__fish_use_subcommand' -l delete-secret-key -d 'Delete private signing key'
+complete -c jfcrypt -n '__fish_use_subcommand' -l fingerprint -d 'List signing fingerprints'
 complete -c jfcrypt -n '__fish_use_subcommand' -l info -d 'Show header info'
 complete -c jfcrypt -n '__fish_use_subcommand' -l keygen -d 'Generate hybrid keypair'
 complete -c jfcrypt -n '__fish_use_subcommand' -l help -s h -d 'Show help'
@@ -1414,6 +1561,7 @@ complete -c jfcrypt -n '__fish_use_subcommand' -l man -d 'Print man page'
 
 complete -c jfcrypt -l base64 -s b -d 'Use base64 encoding'
 complete -c jfcrypt -l armor -s a -d 'Alias for --base64'
+complete -c jfcrypt -l signature-armor -d 'Armor signature or attached envelope'
 complete -c jfcrypt -l no-passphrase -d 'Skip passphrase on --keygen'
 
 # Option-with-value completions (fish treats =VALUE as arg).
@@ -1426,11 +1574,21 @@ complete -c jfcrypt -s k -d '32-byte keyfile' -r
 complete -c jfcrypt -l pubkey -d 'Hybrid public key' -r
 complete -c jfcrypt -l pubkey-fingerprint -d 'Required public key fingerprint (aborts on mismatch)'
 complete -c jfcrypt -l privkey -d 'Hybrid private key' -r
+complete -c jfcrypt -l signing-key -d 'Standalone ML-DSA private key' -r
+complete -c jfcrypt -l local-user -d 'Keyring signing fingerprint' -x
+complete -c jfcrypt -s u -d 'Keyring signing fingerprint' -x
+complete -c jfcrypt -l verify-key -d 'Offline SPKI verification key' -r
+complete -c jfcrypt -l verify-key-fingerprint -d 'Full 128-hex verification pin' -x
+complete -c jfcrypt -l signature-output -d 'Detached signature output' -r
+complete -c jfcrypt -l signed-output -d 'Attached signature output' -r
+complete -c jfcrypt -l require-signature -d 'Require bound detached verification'
+complete -c jfcrypt -l signature -d 'Detached signature for bound restore' -r
+complete -c jfcrypt -l jfcrypt-home -d 'Keyring root' -r
 complete -c jfcrypt -l output -d 'Output file' -r
 complete -c jfcrypt -s o -d 'Output file' -r
 "#;
 
-const MAN_PAGE: &str = r#".TH JFCRYPT 1 "2026-12-15" "jfcrypt 1.0.0" "User Commands"
+const MAN_PAGE: &str = r#".TH JFCRYPT 1 "2026-12-16" "jfcrypt 1.0.0" "User Commands"
 .SH NAME
 jfcrypt \- streaming authenticated encryption for large files
 .SH SYNOPSIS
@@ -1443,7 +1601,9 @@ jfcrypt \- streaming authenticated encryption for large files
 is a streaming authenticated-encryption tool using AES-256-GCM with 1 MiB
 segments (Tink Streaming AEAD). It supports passphrase-based key derivation
 via Argon2id and hybrid post-quantum public-key encryption via X25519
-combined with ML-KEM-768 (FIPS 203).
+combined with ML-KEM-768 (FIPS 203). It also provides independent ML-DSA-87
+(FIPS 204) creator signatures over exact ciphertext, with detached and attached
+containers, explicit trust, and verified-before-plaintext restoration.
 .PP
 When a file is provided, output is auto-named by appending or stripping the
 .I .jfc
@@ -1457,18 +1617,49 @@ Encrypt a file or STDIN.
 Decrypt a file or STDIN.
 .TP
 .B \-\-verify, \-V
-Verify a whole encrypted file (or STDIN) by authenticating every AES-GCM
-segment without writing any plaintext. Exit status 0 means every segment
-authenticated through the final one; tampering, truncation, or a wrong
-key yields a nonzero status. Binary-format files are verified in parallel
-(one worker per core, bounded at 32, at most one segment buffer each);
-base64 files and STDIN use the streaming decryptor into a sink. Accepts
-the same key options as
-.B \-\-decrypt
-(
-.B \-\-privkey,
-.B \-\-keyfile,
-or a passphrase).
+With two paths, verify a detached SIGNATURE against DATA. With one attached
+container, verify its embedded signature. Ordinary single encrypted files and
+STDIN retain legacy whole-file AES-GCM verification without producing plaintext.
+Detached signatures are never discovered from sibling filenames.
+.TP
+.B \-\-verify-aead
+Explicitly select legacy whole-file AEAD verification for one encrypted file or
+STDIN. This never performs signature verification.
+.TP
+.B \-\-verify-signature
+Explicit signature verification for ATTACHED or SIG DATA. Uses the explicitly
+pinned offline key or a trusted keyring entry.
+.TP
+.B \-\-detach-sign FILE
+Sign exact ciphertext FILE into FILE.sig, or FILE.asc with signature armor.
+.TP
+.B \-\-sign FILE
+Create attached FILE.signed, or FILE.signed.asc with signature armor.
+.TP
+.B \-\-signing-keygen
+Generate standalone ML-DSA-87 seed-only private and SPKI public key files.
+.TP
+.B \-\-generate-key
+Generate a passphrase-protected private signing key in the local keyring.
+.TP
+.B \-\-import FILE
+Import public or protected private signing material. Import is always untrusted.
+.TP
+.B \-\-trust-key FP
+Explicitly trust a full 128-hex SPKI SHA-512 fingerprint.
+.TP
+.B \-\-untrust-key FP
+Revoke local trust. Verification fails closed.
+.TP
+.B \-\-list-keys, \-\-list-secret-keys, \-\-fingerprint
+List public/trust or private-key fingerprints without exposing private material.
+.TP
+.B \-\-export FP, \-\-export-secret-key FP
+Export canonical public SPKI or protected private key material.
+.TP
+.B \-\-delete-key FP, \-\-delete-secret-key FP
+Delete public/trust state and private material only through their separate,
+explicit operations.
 .TP
 .B \-\-info
 Show the header metadata of an encrypted file as JSON.
@@ -1493,6 +1684,43 @@ Use base64 encoding for the ciphertext body (text-safe but ~33% larger).
 .B \-\-armor, \-a
 Alias for
 .BR \-\-base64 .
+During standalone signing, -a also selects signature armor. During encryption,
+it continues to armor only the inner ciphertext.
+.TP
+.B \-\-signature-armor
+Independently armor the detached packet or attached envelope.
+.TP
+.BI \-\-signing-key= PATH
+Select a standalone ML-DSA private key (54-byte seed-only DER or
+jfcrypt-protected).
+.TP
+.BI \-\-local-user= FP
+Select a keyring private signing key by full fingerprint. Mutually exclusive
+with
+.BR \-\-signing-key .
+.TP
+.BI \-\-verify-key= PATH
+Select an offline SPKI verification key. Requires the matching full fingerprint.
+.TP
+.BI \-\-verify-key-fingerprint= FP
+Full 128-hex SHA-512 pin for the offline verification key.
+.TP
+.BI \-\-signature-output= PATH
+Detached signature destination. Required when signed ciphertext goes to STDOUT.
+.TP
+.BI \-\-signed-output= PATH
+Attached envelope destination during encryption.
+.TP
+.B \-\-require-signature
+Require bound detached verification during file decryption. No plaintext is
+created before the first signature check, and consumed ciphertext is verified
+again after AEAD authentication.
+.TP
+.BI \-\-signature= PATH
+Detached signature used with --require-signature. Never inferred from siblings.
+.TP
+.BI \-\-jfcrypt-home= PATH
+Override JFCRYPT_HOME and the default ~/.config/jfcrypt keyring root.
 .TP
 .BI \-\-memory= SIZE ", \-m=" SIZE
 Argon2 memory cost. Accepts suffixes (e.g.
@@ -1546,6 +1774,49 @@ Print a shell completion script (bash, zsh, or fish) to stdout.
 .B \-\-man
 Print this man page (troff) to stdout.
 .SH EXAMPLES
+Generate a signing keypair and detached signature:
+.PP
+.RS
+.nf
+jfcrypt --signing-keygen backup-signing
+jfcrypt --detach-sign backup.tar.jfc --signing-key=backup-signing.key
+jfcrypt --verify backup.tar.jfc.sig backup.tar.jfc \
+    --verify-key=backup-signing.pub \
+    --verify-key-fingerprint=FULL_128_HEX_SPKI_SHA512
+.fi
+.RE
+.PP
+Import, explicitly trust, and use keyring key-ID lookup:
+.PP
+.RS
+.nf
+jfcrypt --import backup-signing.pub
+jfcrypt --trust-key FULL_128_HEX_SPKI_SHA512
+jfcrypt --verify backup.tar.jfc.sig backup.tar.jfc
+.fi
+.RE
+.PP
+Create an attached envelope during encryption and restore it:
+.PP
+.RS
+.nf
+jfcrypt -e backup.tar --signing-key=backup-signing.key \
+    --signed-output=backup.tar.jfc.signed
+jfcrypt -d backup.tar.jfc.signed --output=backup.tar \
+    --verify-key=backup-signing.pub \
+    --verify-key-fingerprint=FULL_128_HEX_SPKI_SHA512
+.fi
+.RE
+.PP
+Bind a detached signature to file restoration:
+.PP
+.RS
+.nf
+jfcrypt -d backup.tar.jfc --require-signature \
+    --signature=backup.tar.jfc.sig --output=backup.tar
+.fi
+.RE
+.PP
 Encrypt a file with a passphrase:
 .PP
 .RS
@@ -1603,6 +1874,11 @@ variable is removed from the environment after being read. For scripts,
 prefer
 .BR \-\-pass\-fd
 to avoid environment exposure.
+.TP
+.B JFCRYPT_HOME
+Signing-keyring root when --jfcrypt-home is absent. Defaults to
+~/.config/jfcrypt. The root and its public, private, and trust subdirectories
+must be owner-only and free of symlink traversal.
 .SH FILES
 .TP
 .I *.jfc
@@ -1614,6 +1890,16 @@ when decrypting,
 .I file.jfc
 becomes
 .IR file .
+.TP
+.I *.sig, *.asc
+Detached binary and armored ML-DSA signature packets.
+.TP
+.I *.signed, *.signed.asc
+Attached binary and armored signed-ciphertext envelopes.
+.TP
+.I ~/.config/jfcrypt
+Default local signing keyring. Public SPKI, protected private, and explicit
+trust records are separate; trust updates never rewrite private material.
 .SH SECURITY NOTES
 .IP \(bu 2
 Passphrase-based encryption uses Argon2id. Defaults are time=3,
@@ -1651,6 +1937,18 @@ is rejected.
 The file header carries a format version, pinned to the set of versions
 this build understands; files claiming an unknown version are refused
 rather than mis-read.
+.IP \(bu 2
+ML-DSA-87 signing is independent of X-Wing encryption. Importing a signing key
+never grants trust; offline verification requires both canonical SPKI and its
+full 128-hex SHA-512 pin. Native JFCRYPT armor is not OpenPGP armor.
+.IP \(bu 2
+Signature-required file restores reject stdin/stdout, verify before creating
+plaintext, and verify the exact consumed ciphertext again after AEAD
+authentication. Attached containers are always verified before decryption.
+Standalone public verification is only a precheck, not a bound restore.
+.IP \(bu 2
+The ml-dsa provider has passed NIST vectors and OpenSSL interoperability tests
+but has not received an independent cryptographic audit; see docs/SIGNATURES.md.
 .SH SEE ALSO
 .BR gpg (1),
 .BR age (1)

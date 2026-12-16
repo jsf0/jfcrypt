@@ -1,5 +1,6 @@
 use jfcrypt::armor::{armor_decode, ArmorType};
 use jfcrypt::signature_format::{read_detached_signature, DetachedSignature, SignatureSuite};
+use jfcrypt::signed_container::{inspect_attached, open_attached_payload, AttachedKind};
 use jfcrypt::signing::{
     compute_mu_parts, decode_private_key, decode_public_key, decrypt_private_key,
     signing_fingerprint, signing_key_id, verify_reader, verifying_key,
@@ -1208,6 +1209,205 @@ fn attached_untrusted_or_bad_signature_fails_before_plaintext_creation() {
     );
     assert!(!output.status.success());
     assert!(!dir.join("bad.bin").exists());
+}
+
+#[test]
+fn verify_detached_signature_with_data_uses_keyring() {
+    let (_tmp, dir) = temp();
+    let pin = {
+        prepare_signed_encryption(&dir);
+        signing_pin(&dir)
+    };
+    assert!(
+        run(&dir, &["--import", "signer.pub", "--jfcrypt-home=ring"])
+            .status
+            .success()
+    );
+    assert!(run(&dir, &["--trust-key", &pin, "--jfcrypt-home=ring"])
+        .status
+        .success());
+    let output = run(
+        &dir,
+        &[
+            "--verify",
+            "data.bin.jfc.sig",
+            "data.bin.jfc",
+            "--jfcrypt-home=ring",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn verify_attached_container_uses_keyring() {
+    let (_tmp, dir) = temp();
+    let pin = {
+        prepare_signed_encryption(&dir);
+        signing_pin(&dir)
+    };
+    assert!(run(
+        &dir,
+        &["--sign", "data.bin.jfc", "--signing-key=signer.key"]
+    )
+    .status
+    .success());
+    assert!(
+        run(&dir, &["--import", "signer.pub", "--jfcrypt-home=ring"])
+            .status
+            .success()
+    );
+    assert!(run(&dir, &["--trust-key", &pin, "--jfcrypt-home=ring"])
+        .status
+        .success());
+    let output = run(
+        &dir,
+        &["--verify", "data.bin.jfc.signed", "--jfcrypt-home=ring"],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn recognized_signature_input_never_falls_back_to_aead() {
+    let (_tmp, dir) = temp();
+    prepare_signed_encryption(&dir);
+    let output = run(&dir, &["--verify", "data.bin.jfc.sig", "-k=k.key"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("DATA"));
+
+    let mut bad = fs::read(dir.join("data.bin.jfc.sig")).unwrap();
+    bad[100] ^= 1;
+    fs::write(dir.join("bad.sig"), bad).unwrap();
+    let output = run(&dir, &["--verify", "bad.sig", "data.bin.jfc", "-k=k.key"]);
+    assert!(!output.status.success());
+}
+
+#[test]
+fn legacy_verify_with_decryption_key_is_unchanged() {
+    let (_tmp, dir) = temp();
+    prepare_signed_encryption(&dir);
+    let output = run(&dir, &["--verify", "data.bin.jfc", "-k=k.key"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stderr).contains("authenticated"));
+}
+
+#[test]
+fn verify_aead_explicit_alias_matches_legacy_behavior() {
+    let (_tmp, dir) = temp();
+    prepare_signed_encryption(&dir);
+    let legacy = run(&dir, &["--verify", "data.bin.jfc", "-k=k.key"]);
+    let explicit = run(&dir, &["--verify-aead", "data.bin.jfc", "-k=k.key"]);
+    assert_eq!(legacy.status.success(), explicit.status.success());
+    assert!(explicit.status.success());
+}
+
+#[test]
+fn verify_rejects_ambiguous_arguments_and_implicit_sibling_signatures() {
+    let (_tmp, dir) = temp();
+    prepare_signed_encryption(&dir);
+    let output = run(
+        &dir,
+        &["--verify", "data.bin.jfc.sig", "data.bin.jfc", "extra"],
+    );
+    assert!(!output.status.success());
+    // A sibling .sig must not change ordinary single-file AEAD verification.
+    let output = run(&dir, &["--verify", "data.bin.jfc", "-k=k.key"]);
+    assert!(output.status.success());
+}
+
+#[test]
+fn standalone_armor_alias_does_not_change_encrypt_armor_semantics() {
+    let (_tmp, dir) = temp();
+    setup_plaintext_and_signing_key(&dir);
+    for (name, outer_armor) in [("inner.signed", false), ("both.signed.asc", true)] {
+        let output_arg = format!("--signed-output={name}");
+        let mut args = vec![
+            "-e",
+            "-a",
+            "-k=k.key",
+            "--signing-key=signer.key",
+            &output_arg,
+            "data.bin",
+        ];
+        if outer_armor {
+            args.push("--signature-armor");
+        }
+        let output = run(&dir, &args);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let mut file = fs::File::open(dir.join(name)).unwrap();
+        let inspection = inspect_attached(&mut file).unwrap();
+        assert_eq!(
+            inspection.kind,
+            if outer_armor {
+                AttachedKind::Armored
+            } else {
+                AttachedKind::Binary
+            }
+        );
+        let mut payload = open_attached_payload(&mut file, &inspection).unwrap();
+        let mut header = Vec::new();
+        let mut chunk = [0u8; 64];
+        loop {
+            let count = std::io::Read::read(&mut payload, &mut chunk).unwrap();
+            if count == 0 {
+                break;
+            }
+            header.extend_from_slice(&chunk[..count]);
+            if header.contains(&b'\n') || header.len() >= 512 {
+                break;
+            }
+        }
+        assert!(
+            String::from_utf8_lossy(&header).contains("\"format\":\"base64\""),
+            "unexpected inner header: {}",
+            String::from_utf8_lossy(&header)
+        );
+    }
+}
+
+#[test]
+fn all_success_messages_report_suite_and_full_key_id() {
+    let (_tmp, dir) = temp();
+    prepare_signed_encryption(&dir);
+    assert!(run(
+        &dir,
+        &["--sign", "data.bin.jfc", "--signing-key=signer.key"]
+    )
+    .status
+    .success());
+    let pin = signing_pin(&dir);
+    let detached = verify_attached_with_pin(&dir, "data.bin.jfc.signed");
+    let attached = run(
+        &dir,
+        &[
+            "--verify-signature",
+            "data.bin.jfc.sig",
+            "data.bin.jfc",
+            "--verify-key=signer.pub",
+            &format!("--verify-key-fingerprint={pin}"),
+        ],
+    );
+    for output in [detached, attached] {
+        assert!(output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("ML-DSA-87"));
+        assert!(stderr.contains(&pin));
+    }
 }
 
 #[test]

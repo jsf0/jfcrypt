@@ -478,6 +478,32 @@ pub(crate) fn decrypt_attached_verified<W: Write>(
     Ok(())
 }
 
+pub(crate) fn is_detached_signature_path(path: &str) -> bool {
+    artifact_prefix(path)
+        .map(|prefix| {
+            prefix.starts_with(jfcrypt::signature_format::DETACHED_MAGIC)
+                || prefix.starts_with(b"-----BEGIN JFCRYPT SIGNATURE-----\n")
+        })
+        .unwrap_or(false)
+}
+
+pub(crate) fn is_attached_container_path(path: &str) -> bool {
+    artifact_prefix(path)
+        .map(|prefix| {
+            prefix.starts_with(jfcrypt::signed_container::ATTACHED_MAGIC)
+                || prefix.starts_with(b"-----BEGIN JFCRYPT SIGNED CIPHERTEXT-----\n")
+        })
+        .unwrap_or(false)
+}
+
+fn artifact_prefix(path: &str) -> Option<Vec<u8>> {
+    let file = fs::File::open(path).ok()?;
+    let mut limited = Read::take(file, 128);
+    let mut prefix = Vec::new();
+    limited.read_to_end(&mut prefix).ok()?;
+    Some(prefix)
+}
+
 pub(crate) fn is_attached_path(path: &str) -> bool {
     let mut file = match fs::File::open(path) {
         Ok(file) => file,

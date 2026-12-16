@@ -1,0 +1,366 @@
+.TH JFCRYPT 1 "2026-12-16" "jfcrypt 1.0.0" "User Commands"
+.SH NAME
+jfcrypt \- streaming authenticated encryption for large files
+.SH SYNOPSIS
+.B jfcrypt
+.I command
+.RI [ options ]
+.RI [ file ]
+.SH DESCRIPTION
+.B jfcrypt
+is a streaming authenticated-encryption tool using AES-256-GCM with 1 MiB
+segments (Tink Streaming AEAD). It supports passphrase-based key derivation
+via Argon2id and hybrid post-quantum public-key encryption via X25519
+combined with ML-KEM-768 (FIPS 203). It also provides independent ML-DSA-87
+(FIPS 204) creator signatures over exact ciphertext, with detached and attached
+containers, explicit trust, and verified-before-plaintext restoration.
+.PP
+When a file is provided, output is auto-named by appending or stripping the
+.I .jfc
+extension. Without a file, jfcrypt reads STDIN and writes STDOUT.
+.SH COMMANDS
+.TP
+.B \-\-encrypt, \-e
+Encrypt a file or STDIN.
+.TP
+.B \-\-decrypt, \-d
+Decrypt a file or STDIN.
+.TP
+.B \-\-verify, \-V
+With two paths, verify a detached SIGNATURE against DATA. With one attached
+container, verify its embedded signature. Ordinary single encrypted files and
+STDIN retain legacy whole-file AES-GCM verification without producing plaintext.
+Detached signatures are never discovered from sibling filenames.
+.TP
+.B \-\-verify-aead
+Explicitly select legacy whole-file AEAD verification for one encrypted file or
+STDIN. This never performs signature verification.
+.TP
+.B \-\-verify-signature
+Explicit signature verification for ATTACHED or SIG DATA. Uses the explicitly
+pinned offline key or a trusted keyring entry.
+.TP
+.B \-\-detach-sign FILE
+Sign exact ciphertext FILE into FILE.sig, or FILE.asc with signature armor.
+.TP
+.B \-\-sign FILE
+Create attached FILE.signed, or FILE.signed.asc with signature armor.
+.TP
+.B \-\-signing-keygen
+Generate standalone ML-DSA-87 seed-only private and SPKI public key files.
+.TP
+.B \-\-generate-key
+Generate a passphrase-protected private signing key in the local keyring.
+.TP
+.B \-\-import FILE
+Import public or protected private signing material. Import is always untrusted.
+.TP
+.B \-\-trust-key FP
+Explicitly trust a full 128-hex SPKI SHA-512 fingerprint.
+.TP
+.B \-\-untrust-key FP
+Revoke local trust. Verification fails closed.
+.TP
+.B \-\-list-keys, \-\-list-secret-keys, \-\-fingerprint
+List public/trust or private-key fingerprints without exposing private material.
+.TP
+.B \-\-export FP, \-\-export-secret-key FP
+Export canonical public SPKI or protected private key material.
+.TP
+.B \-\-delete-key FP, \-\-delete-secret-key FP
+Delete public/trust state and private material only through their separate,
+explicit operations.
+.TP
+.B \-\-info
+Show the header metadata of an encrypted file as JSON.
+.TP
+.BI \-\-keygen " [name]"
+Generate a hybrid X25519 + ML-KEM-768 keypair. Writes
+.IB name .pub
+and
+.IB name .key
+(default name: jfcrypt).
+.TP
+.B \-\-help, \-h
+Show usage.
+.TP
+.B \-\-version, \-v
+Show version.
+.SH OPTIONS
+.TP
+.B \-\-base64, \-b
+Use base64 encoding for the ciphertext body (text-safe but ~33% larger).
+.TP
+.B \-\-armor, \-a
+Alias for
+.BR \-\-base64 .
+During standalone signing, -a also selects signature armor. During encryption,
+it continues to armor only the inner ciphertext.
+.TP
+.B \-\-signature-armor
+Independently armor the detached packet or attached envelope.
+.TP
+.BI \-\-signing-key= PATH
+Select a standalone ML-DSA private key (54-byte seed-only DER or
+jfcrypt-protected).
+.TP
+.BI \-\-local-user= FP
+Select a keyring private signing key by full fingerprint. Mutually exclusive
+with
+.BR \-\-signing-key .
+.TP
+.BI \-\-verify-key= PATH
+Select an offline SPKI verification key. Requires the matching full fingerprint.
+.TP
+.BI \-\-verify-key-fingerprint= FP
+Full 128-hex SHA-512 pin for the offline verification key.
+.TP
+.BI \-\-signature-output= PATH
+Detached signature destination. Required when signed ciphertext goes to STDOUT.
+.TP
+.BI \-\-signed-output= PATH
+Attached envelope destination during encryption.
+.TP
+.B \-\-require-signature
+Require bound detached verification during file decryption. No plaintext is
+created before the first signature check, and consumed ciphertext is verified
+again after AEAD authentication.
+.TP
+.BI \-\-signature= PATH
+Detached signature used with --require-signature. Never inferred from siblings.
+.TP
+.BI \-\-jfcrypt-home= PATH
+Override JFCRYPT_HOME and the default ~/.config/jfcrypt keyring root.
+.TP
+.BI \-\-memory= SIZE ", \-m=" SIZE
+Argon2 memory cost. Accepts suffixes (e.g.
+.IR 64M ", " 1G )
+or the literal
+.I auto
+to pick a value based on available RAM (clamped to [256 MiB, 1 GiB]).
+Default: 1G.
+.TP
+.BI \-\-iterations= N ", \-i=" N
+Argon2 iterations. Default: 3.
+.TP
+.BI \-\-keyfile= PATH ", \-k=" PATH
+Use a 32-byte keyfile instead of a passphrase.
+.TP
+.BI \-\-pubkey= PATH
+Encrypt with a hybrid public key produced by
+.BR \-\-keygen .
+.TP
+.BI \-\-pubkey\-fingerprint= FINGERPRINT
+Require the key loaded via the \-\-pubkey=PATH key to have exactly this
+fingerprint (the Fingerprint value printed by \-\-keygen). Colons and case
+are ignored when comparing. If the key file has been substituted for another
+key, encryption aborts with an error instead of encrypting to the attacker's
+key. Requires \-\-pubkey.
+.TP
+.BI \-\-privkey= PATH
+Decrypt with a hybrid private key produced by
+.BR \-\-keygen .
+.TP
+.BI \-\-output= PATH ", \-o=" PATH
+Override the auto-named output file.
+.TP
+.B \-\-no\-passphrase
+Used with
+.BR \-\-keygen :
+write the private key unencrypted.
+.TP
+.BI \-\-passphrase\-fd= FD
+Read the passphrase from file descriptor FD. Preferred for scripts because it
+avoids exposing the passphrase through shell history or the process
+environment.
+.TP
+.BI \-\-pass\-fd= FD
+Alias for
+.BR \-\-passphrase\-fd .
+.TP
+.BI \-\-completions " SHELL"
+Print a shell completion script (bash, zsh, or fish) to stdout.
+.TP
+.B \-\-man
+Print this man page (troff) to stdout.
+.SH EXAMPLES
+Generate a signing keypair and detached signature:
+.PP
+.RS
+.nf
+jfcrypt --signing-keygen backup-signing
+jfcrypt --detach-sign backup.tar.jfc --signing-key=backup-signing.key
+jfcrypt --verify backup.tar.jfc.sig backup.tar.jfc \
+    --verify-key=backup-signing.pub \
+    --verify-key-fingerprint=FULL_128_HEX_SPKI_SHA512
+.fi
+.RE
+.PP
+Import, explicitly trust, and use keyring key-ID lookup:
+.PP
+.RS
+.nf
+jfcrypt --import backup-signing.pub
+jfcrypt --trust-key FULL_128_HEX_SPKI_SHA512
+jfcrypt --verify backup.tar.jfc.sig backup.tar.jfc
+.fi
+.RE
+.PP
+Create an attached envelope during encryption and restore it:
+.PP
+.RS
+.nf
+jfcrypt -e backup.tar --signing-key=backup-signing.key \
+    --signed-output=backup.tar.jfc.signed
+jfcrypt -d backup.tar.jfc.signed --output=backup.tar \
+    --verify-key=backup-signing.pub \
+    --verify-key-fingerprint=FULL_128_HEX_SPKI_SHA512
+.fi
+.RE
+.PP
+Bind a detached signature to file restoration:
+.PP
+.RS
+.nf
+jfcrypt -d backup.tar.jfc --require-signature \
+    --signature=backup.tar.jfc.sig --output=backup.tar
+.fi
+.RE
+.PP
+Encrypt a file with a passphrase:
+.PP
+.RS
+.nf
+jfcrypt -e backup.tar
+.fi
+.RE
+.PP
+Decrypt a file:
+.PP
+.RS
+.nf
+jfcrypt -d backup.tar.jfc
+.fi
+.RE
+.PP
+Verify a file without writing plaintext anywhere:
+.PP
+.RS
+.nf
+jfcrypt --verify backup.tar.jfc
+.fi
+.RE
+.PP
+Generate a hybrid keypair and encrypt to it:
+.PP
+.RS
+.nf
+jfcrypt --keygen backup
+jfcrypt -e --pubkey=backup.pub data.tar
+jfcrypt -d --privkey=backup.key data.tar.jfc
+.fi
+.RE
+.PP
+Stream over a pipe with ASCII armor:
+.PP
+.RS
+.nf
+tar c dir | jfcrypt -a -e > dir.tar.jfc
+.fi
+.RE
+.PP
+Low-memory Argon2 on a small VM:
+.PP
+.RS
+.nf
+jfcrypt --memory=auto -e backup.tar
+.fi
+.RE
+.SH ENVIRONMENT
+.TP
+.B JFCRYPT_PASSPHRASE
+If set and non-empty, used as the passphrase instead of prompting. The
+variable is removed from the environment after being read. For scripts,
+prefer
+.BR \-\-pass\-fd
+to avoid environment exposure.
+.TP
+.B JFCRYPT_HOME
+Signing-keyring root when --jfcrypt-home is absent. Defaults to
+~/.config/jfcrypt. The root and its public, private, and trust subdirectories
+must be owner-only and free of symlink traversal.
+.SH FILES
+.TP
+.I *.jfc
+Conventional extension for jfcrypt-encrypted files. When encrypting,
+.I file
+becomes
+.IR file .jfc ;
+when decrypting,
+.I file.jfc
+becomes
+.IR file .
+.TP
+.I *.sig, *.asc
+Detached binary and armored ML-DSA signature packets.
+.TP
+.I *.signed, *.signed.asc
+Attached binary and armored signed-ciphertext envelopes.
+.TP
+.I ~/.config/jfcrypt
+Default local signing keyring. Public SPKI, protected private, and explicit
+trust records are separate; trust updates never rewrite private material.
+.SH SECURITY NOTES
+.IP \(bu 2
+Passphrase-based encryption uses Argon2id. Defaults are time=3,
+memory=1 GiB, threads=4. On constrained hosts use
+.B \-\-memory=auto
+or a smaller explicit value; decryption requires the same memory cost.
+.IP \(bu 2
+Public-key mode uses a hybrid KEM: X25519 combined with ML-KEM-768 (FIPS
+203). The derived secret is fed through HKDF-SHA-256 before AEAD use.
+.IP \(bu 2
+Passphrases and key material are zeroized in memory when possible, but
+swap and core dumps may persist secrets. Disable swap/coredumps or use
+an encrypted swap device when handling sensitive data.
+.IP \(bu 2
+Each 1 MiB segment is independently authenticated; truncation and
+re-ordering are detected.
+.IP \(bu 2
+When decrypting to STDOUT, each authenticated segment may be emitted before
+later segments and the final marker are checked. A truncated file can thus
+produce a plaintext prefix even though jfcrypt exits nonzero. Failed file
+outputs are deleted, but stdout cannot be recalled. When whole-file
+completeness is required before processing, run
+.BR \-\-verify
+successfully first and do not replace the file between passes.
+.IP \(bu 2
+jfcrypt warns (on stderr) when a keyfile or private key file is group- or
+world-accessible; keep secret key material at mode 600.
+.IP \(bu 2
+Decrypted output files are created with mode 0600 (owner-only) on Unix;
+ciphertext outputs follow the process umask.
+.IP \(bu 2
+Passphrases read from a file descriptor are capped at 64 KiB; longer input
+is rejected.
+.IP \(bu 2
+The file header carries a format version, pinned to the set of versions
+this build understands; files claiming an unknown version are refused
+rather than mis-read.
+.IP \(bu 2
+ML-DSA-87 signing is independent of X-Wing encryption. Importing a signing key
+never grants trust; offline verification requires both canonical SPKI and its
+full 128-hex SHA-512 pin. Native JFCRYPT armor is not OpenPGP armor.
+.IP \(bu 2
+Signature-required file restores reject stdin/stdout, verify before creating
+plaintext, and verify the exact consumed ciphertext again after AEAD
+authentication. Attached containers are always verified before decryption.
+Standalone public verification is only a precheck, not a bound restore.
+.IP \(bu 2
+The ml-dsa provider has passed NIST vectors and OpenSSL interoperability tests
+but has not received an independent cryptographic audit; see docs/SIGNATURES.md.
+.SH SEE ALSO
+.BR gpg (1),
+.BR age (1)
+.SH AUTHORS
+The jfcrypt authors.

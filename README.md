@@ -15,6 +15,8 @@ Memory usage is constant regardless of input size.
 - AES-256-GCM-HKDF streaming AEAD with 1 MiB segments
 - Argon2id passphrase key derivation with tunable memory/time/parallelism
 - X-Wing hybrid post-quantum KEM (X25519 + ML-KEM-768, FIPS 203)
+- Independent ML-DSA-87 (FIPS 204) detached and attached creator signatures
+- Explicit signing-key trust, offline SPKI pins, and bound verified restores
 - Binary or base64 output format
 - Auto-detected Argon2 memory with `--memory=auto`
 - Shell completions (bash/zsh/fish) and man page generation
@@ -146,6 +148,97 @@ jfcrypt --completions zsh > /usr/local/share/zsh/site-functions/_jfcrypt
 # View the man page
 jfcrypt --man | man -l -
 ```
+
+## ML-DSA-87 creator signatures
+
+ML-DSA signing keys are independent of X-Wing encryption keys. Encryption still
+uses the existing X25519 + ML-KEM-768 X-Wing construction and `.jfc` wire format.
+A v1 signature uses pure ML-DSA-87 with external `mu` and context
+`jfcrypt.ciphertext-signature.v1` over the exact emitted ciphertext bytes.
+
+Private signing keys are seed-only PKCS#8 DER or jfcrypt passphrase containers;
+public keys are canonical SPKI DER. A signing fingerprint is the full 128-hex
+SHA-512 digest of that SPKI DER. Native JFCRYPT armor is not OpenPGP armor and is
+not accepted by `gpg --verify`.
+
+### Standalone and detached signing
+
+```bash
+# Generate signer.key (private) and signer.pub (SPKI public key).
+jfcrypt --signing-keygen signer
+
+# Sign an existing ciphertext: backup.tar.jfc.sig.
+jfcrypt --detach-sign backup.tar.jfc --signing-key=signer.key
+
+# Armored detached form: backup.tar.jfc.asc.
+jfcrypt --detach-sign backup.tar.jfc --signing-key=signer.key -a
+
+# Offline verification requires both the SPKI and its full fingerprint.
+jfcrypt --verify backup.tar.jfc.sig backup.tar.jfc \
+  --verify-key=signer.pub --verify-key-fingerprint=FULL_128_HEX_SPKI_SHA512
+```
+
+### Attached signed ciphertext
+
+```bash
+# Wrap existing ciphertext: backup.tar.jfc.signed.
+jfcrypt --sign backup.tar.jfc --signing-key=signer.key
+
+# Or encrypt and emit an attached container in one pass.
+jfcrypt -e backup.tar --signing-key=signer.key \
+  --signed-output=backup.tar.jfc.signed
+
+# Attached verification and restore always authenticate the embedded signature.
+jfcrypt --verify backup.tar.jfc.signed \
+  --verify-key=signer.pub --verify-key-fingerprint=FULL_128_HEX_SPKI_SHA512
+jfcrypt -d backup.tar.jfc.signed --output=backup.tar \
+  --verify-key=signer.pub --verify-key-fingerprint=FULL_128_HEX_SPKI_SHA512
+```
+
+`--sign` means attached output; `--detach-sign` means detached output. During
+encryption, `-a` continues to armor only the inner `.jfc` payload.
+`--signature-armor` independently controls the detached packet or attached
+envelope. Signing is production-randomized through `getrandom::SysRng`.
+
+### Keyring and explicit trust
+
+The keyring root is `--jfcrypt-home`, then `JFCRYPT_HOME`, then
+`~/.config/jfcrypt`. Public, private, and trust records are separate files.
+Importing a key never grants trust, and there is no network key retrieval or
+trust-on-first-use.
+
+```bash
+jfcrypt --import signer.pub
+jfcrypt --trust-key FULL_128_HEX_SPKI_SHA512
+jfcrypt --list-keys
+jfcrypt --verify backup.tar.jfc.sig backup.tar.jfc
+
+# Revocation fails closed.
+jfcrypt --untrust-key FULL_128_HEX_SPKI_SHA512
+```
+
+`--local-user=FULL_FINGERPRINT` selects a keyring private key for signing;
+`--signing-key=PATH` remains the standalone/offline alternative. Public export,
+listings, and trust updates never expose or rewrite private key material.
+
+### Bound restore
+
+Detached restore can require a signature with `--require-signature` and an
+explicit `--signature=PATH`. Attached restore is always bound. These file-output
+modes verify before creating plaintext or loading the private decryption key,
+rewind the same opened artifact, decrypt only the exact ciphertext payload while
+recomputing `mu`, and verify again after AEAD authentication. Any failure deletes
+only the partial output created by that invocation.
+
+```bash
+jfcrypt -d backup.tar.jfc --require-signature \
+  --signature=backup.tar.jfc.sig --output=backup.tar
+```
+
+Bound restore deliberately rejects stdin/stdout: stdout cannot be recalled after
+an irretrievable plaintext prefix. Standalone `--verify` is a public precheck, not
+a substitute for bound restore. Legacy unsigned decryption and single-file AEAD
+verification remain available; use `--verify-aead` to make the latter explicit.
 
 ## Key Management
 
@@ -303,6 +396,7 @@ let (seed, pub_key) = generate_key_pair()?;
 | Key derivation (stream) | HKDF-SHA256 | `hkdf` crate (RustCrypto) |
 | Passphrase KDF | Argon2id | `rust-argon2` crate |
 | Post-quantum KEM | X-Wing (X25519 + ML-KEM-768) | `x25519-dalek` + `ml-kem` + `sha3` |
+| Post-quantum signatures | ML-DSA-87 with external `mu` | `ml-dsa` + `shake` (FIPS 204) |
 | Seed expansion | SHAKE-256 | `sha3` crate (RustCrypto) |
 | KEM combiner | SHA3-256 | `sha3` crate (RustCrypto) |
 
@@ -312,6 +406,9 @@ let (seed, pub_key) = generate_key_pair()?;
 - Per-file random HKDF salt prevents nonce reuse across files
 - Anti-truncation marker (final segment with last-flag) prevents silent truncation
 - X-Wing provides post-quantum security if either X25519 or ML-KEM-768 remains unbroken
+- ML-DSA-87 signatures authenticate backup creators independently of encryption-key possession
+- Signing-key import never grants trust; explicit full-fingerprint trust and revocation fail closed
+- Bound restores verify exact consumed ciphertext before accepting plaintext output
 - ML-KEM implicit rejection prevents decapsulation oracles
 - Key material is zeroized on drop (AES round keys, KEM secrets, passphrases, derived keys)
 - Core dumps are disabled at startup via `setrlimit(RLIMIT_CORE, 0)`
@@ -335,7 +432,7 @@ let (seed, pub_key) = generate_key_pair()?;
 
 - Streaming decryption releases each segment after that segment's tag verifies, before the final segment is known. On stdout, a truncated/corrupted file can therefore yield a plaintext prefix even though jfcrypt later exits nonzero. Failed file outputs are deleted, but stdout cannot be recalled; when whole-file completeness is required before processing, run `--verify` successfully first (and do not replace the file between passes)
 - AES-256-GCM is not key-committing (a theoretical concern in raw-key mode with adversarial ciphertexts)
-- No key rotation or revocation mechanism -- generate new keys and re-encrypt if a key is compromised
+- No automatic X-Wing encryption-key rotation mechanism -- generate new encryption keys and re-encrypt if a KEM key is compromised; ML-DSA trust can be revoked explicitly with `--untrust-key`
 - The `rust-argon2` crate does not zeroize its internal scratch memory; pending upstream fix or migration to RustCrypto `argon2` when its `parallel` feature reaches stable
 
 ## License
