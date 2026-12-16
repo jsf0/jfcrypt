@@ -26,6 +26,8 @@ pub enum Error {
     InvalidPublicKey(String),
     #[error("jfcrypt: invalid private key{}", fmt_msg(.0))]
     InvalidPrivateKey(String),
+    #[error("jfcrypt: invalid armor{}", fmt_msg(.0))]
+    InvalidArmor(String),
     #[error("jfcrypt: invalid signature packet{}", fmt_msg(.0))]
     InvalidSignaturePacket(String),
     #[error("jfcrypt: unsupported signature suite: 0x{0:04X}")]
@@ -89,6 +91,9 @@ impl Error {
     }
     pub fn invalid_private_key<S: Into<String>>(msg: S) -> Self {
         Error::InvalidPrivateKey(msg.into())
+    }
+    pub fn invalid_armor<S: Into<String>>(msg: S) -> Self {
+        Error::InvalidArmor(msg.into())
     }
     pub fn invalid_signature_packet<S: Into<String>>(msg: S) -> Self {
         Error::InvalidSignaturePacket(msg.into())

@@ -23,6 +23,7 @@
 //! assert_eq!(out, pt);
 //! ```
 
+pub mod armor;
 pub mod crypto;
 pub mod decrypt;
 pub mod encrypt;

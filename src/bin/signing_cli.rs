@@ -1,15 +1,18 @@
 //! Signing-key CLI operations.
 
+use jfcrypt::armor::{armor_encode, ArmorType};
 use jfcrypt::signing::{
-    encode_private_key, encode_public_key, generate_signing_key, protect_private_key,
-    signing_fingerprint, verifying_key,
+    decode_private_key, decrypt_private_key, encode_private_key, encode_public_key,
+    generate_signing_key, protect_private_key, sign_reader, signing_fingerprint, verifying_key,
+    MlDsaSigningKey,
 };
 use jfcrypt::{Format, Options};
 use std::fs;
+use std::io::{Read, Write};
 use std::path::Path;
 use zeroize::{Zeroize, Zeroizing};
 
-use super::{get_passphrase_with_confirm, write_keypair_files};
+use super::{get_passphrase, get_passphrase_with_confirm, write_file_mode, write_keypair_files};
 
 pub(crate) fn run_signing_keygen(
     key_name: &str,
@@ -66,5 +69,73 @@ pub(crate) fn run_signing_keygen(
         eprintln!("Signing private key: {private_path} (passphrase-encrypted)");
     }
     eprintln!("Fingerprint: {}", signing_fingerprint(&public_key)?);
+    Ok(())
+}
+
+const PRIVATE_KEY_FILE_CAP: usize = 1024 * 1024;
+
+fn read_capped_regular_file(
+    path: &str,
+    cap: usize,
+) -> Result<Zeroizing<Vec<u8>>, Box<dyn std::error::Error>> {
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.file_type().is_file() {
+        return Err(format!("{path} must be a regular, non-symlink file").into());
+    }
+    if metadata.len() > cap as u64 {
+        return Err(format!("{path} exceeds the {cap}-byte cap").into());
+    }
+    let file = fs::File::open(path)?;
+    let mut limited = Read::take(file, (cap + 1) as u64);
+    let mut data = Zeroizing::new(Vec::with_capacity(metadata.len() as usize));
+    limited.read_to_end(&mut data)?;
+    if data.len() > cap {
+        return Err(format!("{path} exceeds the {cap}-byte cap").into());
+    }
+    Ok(data)
+}
+
+pub(crate) fn load_signing_private_key(
+    path: &str,
+    passphrase_fd: Option<i32>,
+) -> Result<MlDsaSigningKey, Box<dyn std::error::Error>> {
+    let data = read_capped_regular_file(path, PRIVATE_KEY_FILE_CAP)?;
+    if data.len() == 54 {
+        return decode_private_key(&data)
+            .map_err(|error| -> Box<dyn std::error::Error> { Box::new(error) });
+    }
+    if data.first() != Some(&b'{') {
+        return Err("signing private key is neither 54-byte seed-only PKCS#8 DER nor a jfcrypt key container".into());
+    }
+    let mut passphrase = get_passphrase("Enter passphrase for signing key: ", passphrase_fd)?;
+    let result = decrypt_private_key(&data, &passphrase);
+    passphrase.zeroize();
+    result.map_err(|error| -> Box<dyn std::error::Error> { Box::new(error) })
+}
+
+pub(crate) fn run_detach_sign(
+    input_path: &str,
+    signing_key_path: &str,
+    output_path: Option<&str>,
+    armored: bool,
+    passphrase_fd: Option<i32>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let output_path = output_path
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("{input_path}.{}", if armored { "asc" } else { "sig" }));
+    if Path::new(&output_path).exists() || fs::symlink_metadata(&output_path).is_ok() {
+        return Err(format!("signature output {output_path} already exists").into());
+    }
+
+    let signing_key = load_signing_private_key(signing_key_path, passphrase_fd)?;
+    let mut input = fs::File::open(input_path)?;
+    let packet = sign_reader(&signing_key, &mut input)?;
+    let encoded = if armored {
+        armor_encode(ArmorType::Signature, &packet.encode())?
+    } else {
+        packet.encode()
+    };
+    write_file_mode(&output_path, 0o666, |file| file.write_all(&encoded))?;
+    eprintln!("Detached signature: {output_path}");
     Ok(())
 }

@@ -63,6 +63,9 @@ struct CliOpts {
     no_passphrase: bool,
     passphrase_fd: Option<i32>,
     output_file: Option<String>,
+    signing_key_file: Option<String>,
+    signature_output: Option<String>,
+    signature_armor: bool,
     positional: Vec<String>,
 }
 
@@ -116,6 +119,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             co.pubkey_fingerprint = Some(v.to_string());
         } else if let Some(v) = arg.strip_prefix("--privkey=") {
             co.privkey_file = Some(v.to_string());
+        } else if let Some(v) = arg.strip_prefix("--signature-output=") {
+            co.signature_output = Some(v.to_string());
+        } else if let Some(v) = arg.strip_prefix("--signing-key=") {
+            co.signing_key_file = Some(v.to_string());
+        } else if arg == "--signature-armor" {
+            co.signature_armor = true;
         } else if let Some(v) = arg.strip_prefix("--output=") {
             co.output_file = Some(v.to_string());
         } else if let Some(v) = arg.strip_prefix("-o=") {
@@ -220,6 +229,22 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .cloned()
                 .unwrap_or_else(|| "signing".to_string());
             signing_cli::run_signing_keygen(&key_name, &opts, co.no_passphrase, co.passphrase_fd)?;
+        }
+        "--detach-sign" => {
+            if co.positional.len() != 1 {
+                return Err("--detach-sign requires exactly one ciphertext path".into());
+            }
+            let signing_key = co
+                .signing_key_file
+                .as_deref()
+                .ok_or("--detach-sign requires --signing-key=PATH")?;
+            signing_cli::run_detach_sign(
+                &co.positional[0],
+                signing_key,
+                co.signature_output.as_deref(),
+                co.use_base64 || co.signature_armor,
+                co.passphrase_fd,
+            )?;
         }
         "--help" | "-h" => {
             print_usage();
