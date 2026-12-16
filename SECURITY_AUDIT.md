@@ -115,3 +115,123 @@ These are accepted/documented limitations, not silently ignored findings:
 - `mandoc -T lint` and ASCII render — **pass**
 - Staged `make install` and stripped-binary version/man smoke tests — **pass**
 - `git diff --check` — **pass**
+
+## Follow-up ML-DSA signing/verification audit
+
+**Baseline:** `4744c57` (the signed-backup rollout commit), reviewed again on
+2026-12-16. This pass covered the versioned signature packet, external-`mu`
+signing and verification, detached and attached containers, strict native armor,
+keyring trust and private-key handling, CLI routing, and signature-bound restore.
+The earlier AEAD findings above remain part of the audit history; the findings
+below are new to this follow-up.
+
+### F5 — Medium — legacy CLI paths silently discarded signature requirements
+
+`--verify` and `--verify-aead` accepted `--require-signature` and
+`--signature=PATH` but never read them. Ordinary decryption likewise accepted
+`--verify-key` and `--verify-key-fingerprint` without `--require-signature`, then
+performed unsigned decryption. A caller could therefore receive exit status zero
+and an `OK: ... ciphertext authenticated` message while mistakenly believing
+creator authenticity had been required or checked.
+
+**Reproduction:** legacy `--verify` and `--verify-aead` both returned zero with
+`--require-signature --signature=definitely-missing.sig`; the signature file did
+not exist. Ordinary decrypt with an offline signer key and pin, but without
+`--require-signature`, also returned zero and created plaintext.
+
+**Scope:** proper `--verify SIGNATURE DATA`, attached verification, and bound
+`--require-signature` decryption were not bypassed. The defect was misleading
+option routing and downgrade behavior in the legacy paths.
+
+**Fix:** contradictory signature requirements now fail before verification or
+output creation. Legacy AEAD verification rejects detached-signature options and
+offline signer options with an instruction to use `--verify SIGNATURE DATA`.
+Ordinary decryption rejects offline signer options unless bound verification was
+explicitly requested. Three real-CLI regression tests cover the rejected forms;
+unchanged legacy invocations remain covered and green.
+
+### F6 — Low — native key-armor exports could not be consumed
+
+`--export -a` and `--export-secret-key -a` emitted strict `JFCRYPT PUBLIC KEY`
+and `JFCRYPT PRIVATE KEY` armor, but import and offline verification accepted only
+raw DER, and standalone signing accepted only raw seed DER or an unarmored
+jfcrypt private-key container. Thus jfcrypt could not re-import or directly use
+its own armored exports.
+
+**Reproduction:** armored public import and armored private import both failed
+with `signing private key is neither 54-byte seed-only PKCS#8 DER nor a jfcrypt
+key container`; offline verification with armored public SPKI failed the
+2614-byte raw-DER length check.
+
+**Fix:** shared document loaders now decode the corresponding canonical armor
+before applying the existing exact SPKI/PKCS#8/container checks. Private documents
+remain in `Zeroizing` buffers. Armored private reimport stores the decoded
+jfcrypt container, not the outer armor. Four integration tests prove offline
+armored-public verification, untrusted armored-public reimport followed by
+explicit trust, standalone armored-private signing, and byte-identical protected
+container reimport with matching signing identity.
+
+### F7 — Low — concurrent keyring initialization could fail spuriously
+
+`secure_directory()` checked that a keyring directory was absent and then called
+`create()` directly. A concurrent import could create the directory first, causing
+the loser to abort with `AlreadyExists` instead of validating and using the now
+existing directory.
+
+**Reproduction:** the optimized release test suite failed in the existing four-way
+import test. An independent 12-round/48-child probe captured one failure:
+`Error: io error: File exists (os error 17)`.
+
+**Fix:** `AlreadyExists` during that narrow create race is now tolerated, followed
+unconditionally by the existing metadata checks for non-symlink directory type,
+caller ownership, and required permissions. Other creation errors still fail.
+
+**Verification:** the focused release regression passes; 40 rounds/160 concurrent
+imports completed with zero failures. A symlinked root and a pre-existing mode-0755
+root still failed closed with explicit keyring errors.
+
+### Cryptographic and protocol assurance in this pass
+
+- Detached packets retain exact suite/signature lengths, full-SPKI SHA-512 key IDs,
+  strict allocation caps, and mandatory EOF. Attached framing retains checked
+  arithmetic, bounded packet/trailer windows, and canonical streaming armor.
+- Signing uses FIPS 204 external `mu` with context
+  `jfcrypt.ciphertext-signature.v1` and production `SysRng`; verification checks
+  the packet key ID against the independently pinned or explicitly trusted key.
+- Bound detached and attached restores reuse the opened artifact and recompute the
+  signature over consumed ciphertext after AEAD authentication. Existing pathname
+  replacement and same-inode valid-ciphertext substitution tests still pass.
+- New exhaustive differentials flipped every byte in a 4,705-byte detached packet
+  and each of 256 message bytes (4,961 cases), plus every byte in a 4,989-byte
+  binary attached envelope (4,989 cases): **9,950/9,950** mutations either failed
+  strict parsing or failed signature verification.
+- Fresh advisory review covered the ML-DSA decomposition timing issue (patched in
+  `0.1.0-rc.3`), repeated hint indices (patched in `0.1.0-rc.4`), and `UseHint`
+  at `r0 = 0` (patched in `0.1.0-rc.5` and retained in `0.1.0`). The locked
+  `ml-dsa 0.1.3` is beyond all three affected ranges. The upstream warning that
+  the provider has not received an independent cryptographic audit still applies.
+
+### Follow-up final verification evidence
+
+- `make check`: rustfmt and Clippy `--all-targets --locked -- -D warnings` — **pass**
+- `make test` (`cargo test --release --locked`): **177 unit/integration tests plus
+  1 doctest passed; 0 failed**. The explicit 1 GiB RSS probe remains the only
+  ignored test. The 40-test signing-CLI suite was rerun after adding the `-V`
+  alias to both downgrade matrices.
+- Versioned signature probes against the staged, stripped binary: **16/16 pass**,
+  including armored public/private round trips and all legacy downgrade guards.
+- Historical CLI probes against the release build: **35/35 pass**.
+- Concurrent keyring imports after the race fix: **0 failures in 160 children**;
+  symlinked and insecure pre-existing roots still reject.
+- Exhaustive signature mutation differentials: **9,950/9,950 rejected** by strict
+  parsing or signature verification.
+- Valgrind on armored private signing, armored public verification, and armored
+  public/private imports: **0 definite, 0 indirect, 0 possible losses; 0 errors**
+  in each of the four logs.
+- Semgrep: **51 rules on 17 Rust source targets, 0 findings**.
+- Gitleaks Git-history and current-filesystem scans: **0 leaks**.
+- `cargo audit`: **133 locked dependencies, 0 reported vulnerabilities**.
+- Regenerated man page: `mandoc -T lint` and ASCII rendering — **pass**.
+- Staged `make DESTDIR=... PREFIX=/usr install`, stripped-binary version smoke,
+  and full staged signature probes — **pass**.
+- `git diff --check` — **pass**.

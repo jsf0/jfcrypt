@@ -277,3 +277,30 @@ fn every_attached_truncation_is_rejected_without_large_allocation() {
         );
     }
 }
+
+#[test]
+fn every_attached_binary_byte_flip_is_rejected() {
+    let payload = payload_for_mutation_audit();
+    let (original, _, public) = build_attached(&payload, false);
+    let public = jfcrypt::signing::decode_public_key(&public).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("mutated.signed");
+    let mut mutated = original.clone();
+    for index in 0..mutated.len() {
+        mutated[index] ^= 1;
+        fs::write(&path, &mutated).unwrap();
+        let mut file = fs::File::open(&path).unwrap();
+        if let Ok(inspection) = inspect_attached(&mut file) {
+            assert!(
+                !verify_attached_payload(&mut file, &inspection, &public).unwrap(),
+                "attached byte {index} unexpectedly verified"
+            );
+        }
+        mutated[index] ^= 1;
+    }
+    assert_eq!(mutated, original);
+}
+
+fn payload_for_mutation_audit() -> Vec<u8> {
+    (0..256).map(|index| (index % 251) as u8).collect()
+}

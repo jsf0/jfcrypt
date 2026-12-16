@@ -234,3 +234,24 @@ passphrases delivered by file descriptor, distribute verification SPKI and full
 fingerprints separately from uploaded artifacts, and use bound restore for
 recovery automation. Offline/hardware-backed signing offers a stronger boundary
 when available.
+
+## Follow-up audit corrections
+
+A subsequent source and runtime audit of commit `4744c57` found and corrected
+three integration defects without changing the signature wire format or ML-DSA
+provider:
+
+- Legacy AEAD verification/decryption now rejects detached-signature requirements
+  and offline signer options instead of silently ignoring them. Use
+  `--verify SIGNATURE DATA` for public verification and `--require-signature`
+  with `--signature=PATH` for bound restore.
+- Native public/private key armor emitted by `-a` exports is now accepted by
+  import, offline verification, and standalone signing. Armored private imports
+  store the decoded protected container and retain the explicit-trust boundary.
+- Concurrent first-use keyring initialization tolerates a creator race only after
+  revalidating the resulting directory's type, symlink status, owner, and mode.
+
+The follow-up also added four armored-key integration tests, three downgrade
+regressions, and 9,950 exhaustive detached/message/attached single-byte mutation
+cases. Detailed reproductions, scope, advisory triage, and final verification
+evidence are recorded in `SECURITY_AUDIT.md`.

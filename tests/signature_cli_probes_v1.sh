@@ -102,4 +102,57 @@ pass 'ciphertext mutation fails closed'
 cmp data.bin legacy-restored.bin
 pass 'legacy unsigned AEAD behavior is unchanged'
 
+"$JFC" --export "$FP" -a --jfcrypt-home=ring --output=signer-public.asc \
+    >/dev/null 2>export-public-armor.log
+"$JFC" --import signer-public.asc --jfcrypt-home=armor-public-ring \
+    >/dev/null 2>import-public-armor.log
+expect_fail "$JFC" --verify data.sig data.jfc --jfcrypt-home=armor-public-ring
+"$JFC" --trust-key "$FP" --jfcrypt-home=armor-public-ring \
+    >/dev/null 2>trust-public-armor.log
+"$JFC" --verify data.sig data.jfc --jfcrypt-home=armor-public-ring \
+    >/dev/null 2>verify-public-armor-ring.log
+"$JFC" --verify data.sig data.jfc --verify-key=signer-public.asc \
+    --verify-key-fingerprint="$FP" >/dev/null 2>verify-public-armor-offline.log
+pass 'armored public export, explicit-trust reimport, and offline verification'
+
+printf 'signature private armor probe passphrase\n' | "$JFC" --generate-key \
+    -m=1M -i=1 --pass-fd=0 --jfcrypt-home=private-ring \
+    >/dev/null 2>private-keygen.log
+PRIVATE_FP=$(sed -n 's/^Fingerprint: //p' private-keygen.log)
+test "${#PRIVATE_FP}" -eq 128
+"$JFC" --export "$PRIVATE_FP" -a --jfcrypt-home=private-ring \
+    --output=private-public.asc >/dev/null 2>private-public-export.log
+"$JFC" --export-secret-key "$PRIVATE_FP" --jfcrypt-home=private-ring \
+    --output=private-source.jfc >/dev/null 2>private-source-export.log
+"$JFC" --export-secret-key "$PRIVATE_FP" -a --jfcrypt-home=private-ring \
+    --output=private-signing.asc >/dev/null 2>private-armor-export.log
+printf 'signature private armor probe passphrase\n' | "$JFC" --detach-sign data.jfc \
+    --signing-key=private-signing.asc --signature-output=private-standalone.sig \
+    --pass-fd=0 >/dev/null 2>private-standalone-sign.log
+"$JFC" --verify private-standalone.sig data.jfc --verify-key=private-public.asc \
+    --verify-key-fingerprint="$PRIVATE_FP" >/dev/null 2>private-standalone-verify.log
+printf 'signature private armor probe passphrase\n' | "$JFC" --import private-signing.asc \
+    --jfcrypt-home=private-reimport --pass-fd=0 >/dev/null 2>private-reimport.log
+cmp private-source.jfc "private-reimport/private/${PRIVATE_FP}.jfc"
+printf 'signature private armor probe passphrase\n' | "$JFC" --detach-sign data.jfc \
+    --local-user="$PRIVATE_FP" --jfcrypt-home=private-reimport \
+    --signature-output=private-reimport.sig --pass-fd=0 \
+    >/dev/null 2>private-reimport-sign.log
+"$JFC" --verify private-reimport.sig data.jfc --verify-key=private-public.asc \
+    --verify-key-fingerprint="$PRIVATE_FP" >/dev/null 2>private-reimport-verify.log
+pass 'armored private export, standalone signing, and canonical reimport'
+
+expect_fail "$JFC" --verify legacy.jfc -k=k.key --require-signature \
+    --signature=definitely-missing.sig
+expect_fail "$JFC" -V legacy.jfc -k=k.key --require-signature \
+    --signature=definitely-missing.sig
+expect_fail "$JFC" --verify-aead legacy.jfc -k=k.key --require-signature \
+    --signature=definitely-missing.sig
+expect_fail "$JFC" --verify legacy.jfc -k=k.key --verify-key=signer.pub \
+    --verify-key-fingerprint="$FP"
+expect_fail "$JFC" -d legacy.jfc -k=k.key --verify-key=signer.pub \
+    --verify-key-fingerprint="$FP" --output=forbidden-downgrade.bin
+test ! -e forbidden-downgrade.bin
+pass 'legacy paths reject ignored signature requirements and signer options'
+
 printf 'SUMMARY: %s signature v1 probes passed, 0 failed\n' "$COUNT"

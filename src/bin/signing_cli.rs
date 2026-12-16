@@ -108,11 +108,23 @@ pub(crate) fn read_capped_regular_file(
     Ok(data)
 }
 
+pub(crate) fn read_signing_private_document(
+    path: &str,
+    cap: usize,
+) -> Result<Zeroizing<Vec<u8>>, Box<dyn std::error::Error>> {
+    let data = read_capped_regular_file(path, cap)?;
+    if data.starts_with(b"-----BEGIN JFCRYPT PRIVATE KEY-----") {
+        Ok(Zeroizing::new(armor_decode(ArmorType::PrivateKey, &data)?))
+    } else {
+        Ok(data)
+    }
+}
+
 pub(crate) fn load_signing_private_key(
     path: &str,
     passphrase_fd: Option<i32>,
 ) -> Result<MlDsaSigningKey, Box<dyn std::error::Error>> {
-    let data = read_capped_regular_file(path, PRIVATE_KEY_FILE_CAP)?;
+    let data = read_signing_private_document(path, PRIVATE_KEY_FILE_CAP)?;
     if data.len() == 54 {
         return decode_private_key(&data)
             .map_err(|error| -> Box<dyn std::error::Error> { Box::new(error) });
@@ -180,6 +192,22 @@ pub(crate) fn run_detach_sign(
 
 const PUBLIC_KEY_FILE_CAP: usize = 8192;
 
+pub(crate) fn decode_public_key_document(
+    data: &[u8],
+) -> Result<MlDsaVerifyingKey, Box<dyn std::error::Error>> {
+    if data.starts_with(b"-----BEGIN JFCRYPT PUBLIC KEY-----") {
+        let der = armor_decode(ArmorType::PublicKey, data)?;
+        Ok(decode_public_key(&der)?)
+    } else {
+        Ok(decode_public_key(data)?)
+    }
+}
+
+pub(crate) fn load_public_key(path: &str) -> Result<MlDsaVerifyingKey, Box<dyn std::error::Error>> {
+    let data = read_capped_regular_file(path, PUBLIC_KEY_FILE_CAP)?;
+    decode_public_key_document(&data)
+}
+
 fn load_detached_packet(
     signature_path: &str,
 ) -> Result<DetachedSignature, Box<dyn std::error::Error>> {
@@ -200,8 +228,7 @@ pub(crate) fn load_detached_verification(
 ) -> Result<(DetachedSignature, MlDsaVerifyingKey), Box<dyn std::error::Error>> {
     let packet = load_detached_packet(signature_path)?;
 
-    let public_der = read_capped_regular_file(verifying_key_path, PUBLIC_KEY_FILE_CAP)?;
-    let public_key = decode_public_key(&public_der)?;
+    let public_key = load_public_key(verifying_key_path)?;
     verify_signing_fingerprint(&public_key, pinned_fingerprint)?;
     if packet.key_id() != &signing_key_id(&public_key)? {
         return Err("signature packet key ID does not match the pinned verification key".into());
@@ -397,8 +424,7 @@ pub(crate) fn run_verify_attached(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut data = fs::File::open(data_path)?;
     let inspection = inspect_attached(&mut data)?;
-    let public_der = read_capped_regular_file(verifying_key_path, PUBLIC_KEY_FILE_CAP)?;
-    let public_key = decode_public_key(&public_der)?;
+    let public_key = load_public_key(verifying_key_path)?;
     verify_signing_fingerprint(&public_key, pinned_fingerprint)?;
     if inspection.packet.key_id() != &signing_key_id(&public_key)? {
         return Err("attached packet key ID does not match the pinned verification key".into());
@@ -433,8 +459,7 @@ pub(crate) fn open_attached_verified(
 ) -> Result<(fs::File, AttachedInspection, MlDsaVerifyingKey), Box<dyn std::error::Error>> {
     let mut data = fs::File::open(data_path)?;
     let inspection = inspect_attached(&mut data)?;
-    let public_der = read_capped_regular_file(verifying_key_path, PUBLIC_KEY_FILE_CAP)?;
-    let public_key = decode_public_key(&public_der)?;
+    let public_key = load_public_key(verifying_key_path)?;
     verify_signing_fingerprint(&public_key, pinned_fingerprint)?;
     if inspection.packet.key_id() != &signing_key_id(&public_key)? {
         return Err("attached packet key ID does not match the pinned verification key".into());

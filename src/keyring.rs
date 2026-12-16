@@ -286,15 +286,27 @@ fn secure_directory(path: &Path, check_permissions: bool) -> Result<()> {
     match fs::symlink_metadata(path) {
         Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                let mut builder = fs::DirBuilder::new();
-                builder.mode(0o700);
-                builder.create(path)?;
+            let creation = {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    let mut builder = fs::DirBuilder::new();
+                    builder.mode(0o700);
+                    builder.create(path)
+                }
+                #[cfg(not(unix))]
+                {
+                    fs::create_dir(path)
+                }
+            };
+            if let Err(error) = creation {
+                // A concurrent initializer may win the create race. Its result
+                // is not trusted blindly: metadata, type, symlink, ownership,
+                // and permissions are still validated immediately below.
+                if error.kind() != std::io::ErrorKind::AlreadyExists {
+                    return Err(error.into());
+                }
             }
-            #[cfg(not(unix))]
-            fs::create_dir(path)?;
         }
         Err(error) => return Err(error.into()),
     }

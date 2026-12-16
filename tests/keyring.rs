@@ -486,3 +486,229 @@ fn trust_file_substitution_and_symlinked_entries_fail_closed() {
         assert!(!verify_with_keyring(&dir).status.success());
     }
 }
+
+#[test]
+fn armored_public_export_works_as_offline_verification_key() {
+    let (_tmp, dir) = temp();
+    let pin = setup_signed(&dir);
+    assert!(import_public(&dir).status.success());
+    assert!(kr(&dir, &["--export", &pin, "-a", "--output=signer.asc"])
+        .status
+        .success());
+
+    let output = run(
+        &dir,
+        &[
+            "--verify-signature",
+            "data.bin.jfc.sig",
+            "data.bin.jfc",
+            "--verify-key=signer.asc",
+            &format!("--verify-key-fingerprint={pin}"),
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "armored public export was not accepted: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn armored_public_reimport_preserves_explicit_trust_boundary() {
+    let (_tmp, dir) = temp();
+    let pin = setup_signed(&dir);
+    assert!(import_public(&dir).status.success());
+    assert!(kr(&dir, &["--export", &pin, "-a", "--output=signer.asc"])
+        .status
+        .success());
+
+    let imported = run(
+        &dir,
+        &["--import", "signer.asc", "--jfcrypt-home=reimported"],
+    );
+    assert!(
+        imported.status.success(),
+        "armored public reimport failed: {}",
+        String::from_utf8_lossy(&imported.stderr)
+    );
+    let verify_args = ["--verify-signature", "data.bin.jfc.sig", "data.bin.jfc"];
+    let output = run(
+        &dir,
+        &[verify_args.as_slice(), &["--jfcrypt-home=reimported"]].concat(),
+    );
+    assert!(!output.status.success(), "reimport must remain untrusted");
+    assert!(
+        run(&dir, &["--trust-key", &pin, "--jfcrypt-home=reimported"],)
+            .status
+            .success()
+    );
+    let output = run(
+        &dir,
+        &[verify_args.as_slice(), &["--jfcrypt-home=reimported"]].concat(),
+    );
+    assert!(
+        output.status.success(),
+        "explicitly trusted reimport did not verify: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn armored_private_export_works_as_standalone_signing_key() {
+    let (_tmp, dir) = temp();
+    setup_signed(&dir);
+    let passphrase = b"armored private export passphrase\n";
+    let generated = kr_input(
+        &dir,
+        &["--generate-key", "-m=1M", "-i=1", "--pass-fd=0"],
+        passphrase,
+    );
+    assert!(generated.status.success());
+    let pin = String::from_utf8_lossy(&generated.stderr)
+        .lines()
+        .find_map(|line| line.strip_prefix("Fingerprint: "))
+        .unwrap()
+        .trim()
+        .to_string();
+    assert!(kr(&dir, &["--export", &pin, "--output=armored-signer.pub"])
+        .status
+        .success());
+    assert!(kr(
+        &dir,
+        &[
+            "--export-secret-key",
+            &pin,
+            "-a",
+            "--output=armored-signer.key",
+        ],
+    )
+    .status
+    .success());
+
+    let signed = run_input(
+        &dir,
+        &[
+            "--detach-sign",
+            "data.bin.jfc",
+            "--signing-key=armored-signer.key",
+            "--signature-output=armored-private.sig",
+            "--pass-fd=0",
+        ],
+        passphrase,
+    );
+    assert!(
+        signed.status.success(),
+        "armored private export could not sign: {}",
+        String::from_utf8_lossy(&signed.stderr)
+    );
+    let output = run(
+        &dir,
+        &[
+            "--verify-signature",
+            "armored-private.sig",
+            "data.bin.jfc",
+            "--verify-key=armored-signer.pub",
+            &format!("--verify-key-fingerprint={pin}"),
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "signature from armored private key did not verify: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn armored_private_reimport_stores_decoded_container_and_identity() {
+    let (_tmp, dir) = temp();
+    setup_signed(&dir);
+    let passphrase = b"armored private reimport passphrase\n";
+    let generated = kr_input(
+        &dir,
+        &["--generate-key", "-m=1M", "-i=1", "--pass-fd=0"],
+        passphrase,
+    );
+    assert!(generated.status.success());
+    let pin = String::from_utf8_lossy(&generated.stderr)
+        .lines()
+        .find_map(|line| line.strip_prefix("Fingerprint: "))
+        .unwrap()
+        .trim()
+        .to_string();
+    assert!(
+        kr(&dir, &["--export", &pin, "--output=reimport-signer.pub"])
+            .status
+            .success()
+    );
+    assert!(kr(
+        &dir,
+        &["--export-secret-key", &pin, "--output=original-private.key"],
+    )
+    .status
+    .success());
+    assert!(kr(
+        &dir,
+        &[
+            "--export-secret-key",
+            &pin,
+            "-a",
+            "--output=armored-private.key",
+        ],
+    )
+    .status
+    .success());
+
+    let imported = run_input(
+        &dir,
+        &[
+            "--import",
+            "armored-private.key",
+            "--jfcrypt-home=reimported-private",
+            "--pass-fd=0",
+        ],
+        passphrase,
+    );
+    assert!(
+        imported.status.success(),
+        "armored private reimport failed: {}",
+        String::from_utf8_lossy(&imported.stderr)
+    );
+    assert_eq!(
+        fs::read(dir.join("original-private.key")).unwrap(),
+        fs::read(
+            dir.join("reimported-private/private")
+                .join(format!("{pin}.jfc")),
+        )
+        .unwrap(),
+        "keyring stored outer armor instead of the decoded protected container"
+    );
+
+    let signed = run_input(
+        &dir,
+        &[
+            "--detach-sign",
+            "data.bin.jfc",
+            &format!("--local-user={pin}"),
+            "--jfcrypt-home=reimported-private",
+            "--signature-output=reimported-private.sig",
+            "--pass-fd=0",
+        ],
+        passphrase,
+    );
+    assert!(
+        signed.status.success(),
+        "reimported private key could not sign: {}",
+        String::from_utf8_lossy(&signed.stderr)
+    );
+    let output = run(
+        &dir,
+        &[
+            "--verify-signature",
+            "reimported-private.sig",
+            "data.bin.jfc",
+            "--verify-key=reimport-signer.pub",
+            &format!("--verify-key-fingerprint={pin}"),
+        ],
+    );
+    assert!(output.status.success());
+}

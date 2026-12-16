@@ -194,6 +194,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if co.pubkey_fingerprint.is_some() && co.pubkey_file.is_none() {
         return Err("--pubkey-fingerprint requires --pubkey".into());
     }
+    if matches!(command.as_str(), "--verify" | "-V" | "--verify-aead")
+        && (co.require_signature || co.signature_file.is_some())
+    {
+        return Err(
+            "--require-signature and --signature are decryption options; use --verify SIGNATURE DATA for signature verification"
+                .into(),
+        );
+    }
 
     match command.as_str() {
         "--encrypt" | "-e" => {
@@ -415,6 +423,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 if co.signature_file.is_some() {
                     return Err("--signature requires --require-signature during decryption".into());
                 }
+                if co.verify_key_file.is_some() || co.verify_key_fingerprint.is_some() {
+                    return Err(
+                        "offline signer options require --require-signature for detached ciphertext"
+                            .into(),
+                    );
+                }
                 let (src, dst, out_path) =
                     open_io(input_file.as_deref(), co.output_file.as_deref(), false)?;
                 let res = do_decrypt(src, dst, &co);
@@ -475,6 +489,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     _ => return Err("explicit verification requires both --verify-key and --verify-key-fingerprint".into()),
                 }
             } else {
+                if co.verify_key_file.is_some() || co.verify_key_fingerprint.is_some() {
+                    return Err(
+                        "offline signer options require an attached container or SIGNATURE and DATA paths"
+                            .into(),
+                    );
+                }
                 run_verify(&co)?;
             }
         }
@@ -484,6 +504,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             if co.output_file.is_some() {
                 return Err("--verify-aead writes no output".into());
+            }
+            if co.verify_key_file.is_some() || co.verify_key_fingerprint.is_some() {
+                return Err("offline signer options cannot be used with --verify-aead".into());
             }
             run_verify(&co)?;
         }
@@ -1283,7 +1306,7 @@ COMMANDS:
     --keygen [name]     Generate an X-Wing hybrid KEM keypair
     --signing-keygen    Generate standalone ML-DSA-87 signing keys
     --generate-key      Generate a protected keyring signing key
-    --import FILE       Import a signing public/private key (untrusted)
+    --import FILE         Import binary/armored signing keys (untrusted)
     --trust-key FP      Explicitly trust a full 128-hex fingerprint
     --untrust-key FP    Revoke local signing trust
     --list-keys         List signing keys and trust
@@ -1309,9 +1332,9 @@ OPTIONS:
     --pubkey-fingerprint=FP   Require the --pubkey key to have fingerprint FP
                               (as printed by --keygen); mismatch aborts
     --privkey=PATH            Decrypt with a hybrid private key (from --keygen)
-    --signing-key=PATH        Standalone protected ML-DSA private key
+    --signing-key=PATH        Standalone ML-DSA private key (DER/container/armor)
     --local-user=FP, -u=FP    Select a keyring signing key by full fingerprint
-    --verify-key=PATH         Offline SPKI verification key
+    --verify-key=PATH         Offline SPKI verification key (DER/armor)
     --verify-key-fingerprint=FP
                               Full 128-hex pin for --verify-key (required)
     --signature-output=PATH   Detached signature destination
@@ -1413,6 +1436,8 @@ SECURITY:
     - Signature-required file restores verify before plaintext creation and
       verify the exact consumed ciphertext again before accepting output
     - Native JFCRYPT armor is not OpenPGP armor; gpg cannot verify it
+    - Legacy AEAD paths reject signature requirements and offline signer options
+      instead of silently ignoring them; use --verify SIGNATURE DATA for signatures
 
 "#;
     eprint!("{}", usage);
@@ -1643,7 +1668,8 @@ Generate standalone ML-DSA-87 seed-only private and SPKI public key files.
 Generate a passphrase-protected private signing key in the local keyring.
 .TP
 .B \-\-import FILE
-Import public or protected private signing material. Import is always untrusted.
+Import public or protected private signing material in binary DER/container form
+or corresponding strict native key armor. Import is always untrusted.
 .TP
 .B \-\-trust-key FP
 Explicitly trust a full 128-hex SPKI SHA-512 fingerprint.
@@ -1691,8 +1717,8 @@ it continues to armor only the inner ciphertext.
 Independently armor the detached packet or attached envelope.
 .TP
 .BI \-\-signing-key= PATH
-Select a standalone ML-DSA private key (54-byte seed-only DER or
-jfcrypt-protected).
+Select a standalone ML-DSA private key (54-byte seed-only DER,
+jfcrypt-protected, or corresponding native private-key armor).
 .TP
 .BI \-\-local-user= FP
 Select a keyring private signing key by full fingerprint. Mutually exclusive
@@ -1700,7 +1726,8 @@ with
 .BR \-\-signing-key .
 .TP
 .BI \-\-verify-key= PATH
-Select an offline SPKI verification key. Requires the matching full fingerprint.
+Select an offline SPKI verification key in canonical DER or native public-key
+armor. Requires the matching full fingerprint.
 .TP
 .BI \-\-verify-key-fingerprint= FP
 Full 128-hex SHA-512 pin for the offline verification key.
@@ -1946,6 +1973,9 @@ Signature-required file restores reject stdin/stdout, verify before creating
 plaintext, and verify the exact consumed ciphertext again after AEAD
 authentication. Attached containers are always verified before decryption.
 Standalone public verification is only a precheck, not a bound restore.
+Legacy unsigned/AEAD operations reject detached-signature requirements and
+offline signer options instead of silently ignoring them. Detached public
+verification uses --verify SIGNATURE DATA.
 .IP \(bu 2
 The ml-dsa provider has passed NIST vectors and OpenSSL interoperability tests
 but has not received an independent cryptographic audit; see docs/SIGNATURES.md.

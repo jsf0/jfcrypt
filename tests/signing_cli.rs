@@ -1474,3 +1474,73 @@ fn attached_output_write_failure_leaves_no_partial_container() {
     assert!(!output.status.success());
     assert!(!dir.join("missing-parent/out.signed").exists());
 }
+
+#[test]
+fn legacy_verify_rejects_signature_requirements_instead_of_downgrading() {
+    let (_tmp, dir) = temp();
+    prepare_signed_encryption(&dir);
+    for command in ["--verify", "-V", "--verify-aead"] {
+        let output = run(
+            &dir,
+            &[
+                command,
+                "data.bin.jfc",
+                "-k=k.key",
+                "--require-signature",
+                "--signature=definitely-missing.sig",
+            ],
+        );
+        assert!(
+            !output.status.success(),
+            "{command} silently downgraded an explicit signature requirement to AEAD"
+        );
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("OK:"));
+    }
+}
+
+#[test]
+fn legacy_verify_rejects_offline_signer_options_without_signed_input() {
+    let (_tmp, dir) = temp();
+    prepare_signed_encryption(&dir);
+    let pin = signing_pin(&dir);
+    for command in ["--verify", "-V", "--verify-aead"] {
+        let output = run(
+            &dir,
+            &[
+                command,
+                "data.bin.jfc",
+                "-k=k.key",
+                "--verify-key=signer.pub",
+                &format!("--verify-key-fingerprint={pin}"),
+            ],
+        );
+        assert!(
+            !output.status.success(),
+            "{command} silently ignored offline signer verification options"
+        );
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("OK:"));
+    }
+}
+
+#[test]
+fn unsigned_decrypt_rejects_offline_signer_options_without_requirement() {
+    let (_tmp, dir) = temp();
+    prepare_signed_encryption(&dir);
+    let pin = signing_pin(&dir);
+    let output = run(
+        &dir,
+        &[
+            "-d",
+            "data.bin.jfc",
+            "-k=k.key",
+            "--verify-key=signer.pub",
+            &format!("--verify-key-fingerprint={pin}"),
+            "--output=must-not-exist.bin",
+        ],
+    );
+    assert!(
+        !output.status.success(),
+        "decrypt silently ignored offline signer verification options"
+    );
+    assert!(!dir.join("must-not-exist.bin").exists());
+}

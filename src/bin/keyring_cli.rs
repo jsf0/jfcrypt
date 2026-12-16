@@ -49,7 +49,7 @@ fn export_data(
 fn import_key(path: &str, co: &CliOpts, opts: &Options) -> Result<(), Box<dyn std::error::Error>> {
     let ring = keyring(co)?;
     let public_candidate = signing_cli::read_capped_regular_file(path, 8192)?;
-    if let Ok(public) = jfcrypt::signing::decode_public_key(&public_candidate) {
+    if let Ok(public) = signing_cli::decode_public_key_document(&public_candidate) {
         let fingerprint = ring.import_public_der(&encode_public_key(&public)?)?;
         eprintln!("Imported public key: {fingerprint}");
         eprintln!("Trust: untrusted (use --trust-key to enable verification)");
@@ -59,7 +59,7 @@ fn import_key(path: &str, co: &CliOpts, opts: &Options) -> Result<(), Box<dyn st
     let signing_key = signing_cli::load_signing_private_key(path, co.passphrase_fd)?;
     let public = verifying_key(&signing_key);
     let public_der = encode_public_key(&public)?;
-    let sealed = signing_cli::read_capped_regular_file(path, PRIVATE_CAP)?;
+    let sealed = signing_cli::read_signing_private_document(path, PRIVATE_CAP)?;
     if sealed.len() == 54 {
         let mut passphrase = get_passphrase_with_confirm(
             "Enter passphrase for imported private key: ",

@@ -53,7 +53,8 @@ Generate standalone ML-DSA-87 seed-only private and SPKI public key files.
 Generate a passphrase-protected private signing key in the local keyring.
 .TP
 .B \-\-import FILE
-Import public or protected private signing material. Import is always untrusted.
+Import public or protected private signing material in binary DER/container form
+or corresponding strict native key armor. Import is always untrusted.
 .TP
 .B \-\-trust-key FP
 Explicitly trust a full 128-hex SPKI SHA-512 fingerprint.
@@ -101,8 +102,8 @@ it continues to armor only the inner ciphertext.
 Independently armor the detached packet or attached envelope.
 .TP
 .BI \-\-signing-key= PATH
-Select a standalone ML-DSA private key (54-byte seed-only DER or
-jfcrypt-protected).
+Select a standalone ML-DSA private key (54-byte seed-only DER,
+jfcrypt-protected, or corresponding native private-key armor).
 .TP
 .BI \-\-local-user= FP
 Select a keyring private signing key by full fingerprint. Mutually exclusive
@@ -110,7 +111,8 @@ with
 .BR \-\-signing-key .
 .TP
 .BI \-\-verify-key= PATH
-Select an offline SPKI verification key. Requires the matching full fingerprint.
+Select an offline SPKI verification key in canonical DER or native public-key
+armor. Requires the matching full fingerprint.
 .TP
 .BI \-\-verify-key-fingerprint= FP
 Full 128-hex SHA-512 pin for the offline verification key.
@@ -356,6 +358,9 @@ Signature-required file restores reject stdin/stdout, verify before creating
 plaintext, and verify the exact consumed ciphertext again after AEAD
 authentication. Attached containers are always verified before decryption.
 Standalone public verification is only a precheck, not a bound restore.
+Legacy unsigned/AEAD operations reject detached-signature requirements and
+offline signer options instead of silently ignoring them. Detached public
+verification uses --verify SIGNATURE DATA.
 .IP \(bu 2
 The ml-dsa provider has passed NIST vectors and OpenSSL interoperability tests
 but has not received an independent cryptographic audit; see docs/SIGNATURES.md.

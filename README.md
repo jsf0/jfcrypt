@@ -157,9 +157,12 @@ A v1 signature uses pure ML-DSA-87 with external `mu` and context
 `jfcrypt.ciphertext-signature.v1` over the exact emitted ciphertext bytes.
 
 Private signing keys are seed-only PKCS#8 DER or jfcrypt passphrase containers;
-public keys are canonical SPKI DER. A signing fingerprint is the full 128-hex
-SHA-512 digest of that SPKI DER. Native JFCRYPT armor is not OpenPGP armor and is
-not accepted by `gpg --verify`.
+public keys are canonical SPKI DER. Exports and imports also accept the
+corresponding strict native `JFCRYPT PUBLIC KEY` and `JFCRYPT PRIVATE KEY`
+armor; armored private imports store the decoded protected container, never a
+second armored wrapper. A signing fingerprint is the full 128-hex SHA-512
+digest of the canonical SPKI DER. Native JFCRYPT armor is not OpenPGP armor and
+is not accepted by `gpg --verify`.
 
 ### Standalone and detached signing
 
@@ -239,6 +242,9 @@ Bound restore deliberately rejects stdin/stdout: stdout cannot be recalled after
 an irretrievable plaintext prefix. Standalone `--verify` is a public precheck, not
 a substitute for bound restore. Legacy unsigned decryption and single-file AEAD
 verification remain available; use `--verify-aead` to make the latter explicit.
+Legacy paths reject `--require-signature`, `--signature`, and offline signer-key
+options rather than silently dropping them; detached public verification uses
+`--verify SIGNATURE DATA`, while authenticated restore uses the bound form above.
 
 ## Key Management
 

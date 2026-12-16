@@ -1,6 +1,7 @@
 use jfcrypt::errors::Error;
 use jfcrypt::signature_format::{
-    DetachedSignature, SignatureSuite, DETACHED_PREFIX_LEN, SIGNATURE_CONTEXT,
+    decode_detached_signature, DetachedSignature, SignatureSuite, DETACHED_PREFIX_LEN,
+    SIGNATURE_CONTEXT,
 };
 use jfcrypt::signing::{
     generate_signing_key, sign_reader, sign_reader_with_rng, sign_with_writer, signing_key_id,
@@ -398,4 +399,36 @@ fn bound_reader_second_signature_check_detects_same_inode_mutation() {
     .unwrap();
     assert!(!valid);
     assert_eq!(replacement_plaintext, plaintext_b);
+}
+
+#[test]
+fn every_detached_packet_and_message_byte_flip_is_rejected() {
+    let data = payload(256);
+    let sk = generate_signing_key().unwrap();
+    let vk = verifying_key(&sk);
+    let packet = sign_reader(&sk, &mut Cursor::new(&data)).unwrap();
+    let original = packet.encode();
+    let mut mutated = original.clone();
+    for index in 0..mutated.len() {
+        mutated[index] ^= 1;
+        if let Ok(candidate) = decode_detached_signature(&mutated) {
+            assert!(
+                !verify_reader(&vk, &mut Cursor::new(&data), &candidate).unwrap(),
+                "detached packet byte {index} unexpectedly verified"
+            );
+        }
+        mutated[index] ^= 1;
+    }
+    assert_eq!(mutated, original);
+
+    let mut message = data.clone();
+    for index in 0..message.len() {
+        message[index] ^= 1;
+        assert!(
+            !verify_reader(&vk, &mut Cursor::new(&message), &packet).unwrap(),
+            "message byte {index} unexpectedly verified"
+        );
+        message[index] ^= 1;
+    }
+    assert_eq!(message, data);
 }
