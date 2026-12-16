@@ -1,7 +1,7 @@
 //! Signing-key CLI operations.
 
 use jfcrypt::armor::{armor_decode, armor_encode, ArmorType, MAX_ARMORED_PACKET};
-use jfcrypt::signature_format::decode_detached_signature;
+use jfcrypt::signature_format::{decode_detached_signature, DetachedSignature};
 use jfcrypt::signing::{
     decode_private_key, decode_public_key, decrypt_private_key, encode_private_key,
     encode_public_key, generate_signing_key, protect_private_key, sign_reader, signing_fingerprint,
@@ -114,6 +114,30 @@ pub(crate) fn load_signing_private_key(
     result.map_err(|error| -> Box<dyn std::error::Error> { Box::new(error) })
 }
 
+pub(crate) fn preflight_new_output(
+    path: &str,
+    description: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if Path::new(path).exists() || fs::symlink_metadata(path).is_ok() {
+        return Err(format!("{description} {path} already exists").into());
+    }
+    Ok(())
+}
+
+pub(crate) fn write_detached_packet(
+    output_path: &str,
+    packet: &DetachedSignature,
+    armored: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let encoded = if armored {
+        armor_encode(ArmorType::Signature, &packet.encode())?
+    } else {
+        packet.encode()
+    };
+    write_file_mode(output_path, 0o666, |file| file.write_all(&encoded))?;
+    Ok(())
+}
+
 pub(crate) fn run_detach_sign(
     input_path: &str,
     signing_key_path: &str,
@@ -124,19 +148,12 @@ pub(crate) fn run_detach_sign(
     let output_path = output_path
         .map(str::to_string)
         .unwrap_or_else(|| format!("{input_path}.{}", if armored { "asc" } else { "sig" }));
-    if Path::new(&output_path).exists() || fs::symlink_metadata(&output_path).is_ok() {
-        return Err(format!("signature output {output_path} already exists").into());
-    }
+    preflight_new_output(&output_path, "signature output")?;
 
     let signing_key = load_signing_private_key(signing_key_path, passphrase_fd)?;
     let mut input = fs::File::open(input_path)?;
     let packet = sign_reader(&signing_key, &mut input)?;
-    let encoded = if armored {
-        armor_encode(ArmorType::Signature, &packet.encode())?
-    } else {
-        packet.encode()
-    };
-    write_file_mode(&output_path, 0o666, |file| file.write_all(&encoded))?;
+    write_detached_packet(&output_path, &packet, armored)?;
     eprintln!("Detached signature: {output_path}");
     Ok(())
 }

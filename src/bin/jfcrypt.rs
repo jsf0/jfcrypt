@@ -183,9 +183,75 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 return Err("--privkey cannot be used with --encrypt, use --pubkey".into());
             }
             let input_file = co.positional.first().cloned();
-            let (src, dst, out_path) =
+            let ciphertext_path = co.output_file.clone().or_else(|| {
+                input_file
+                    .as_ref()
+                    .map(|path| format!("{path}{SEALED_EXT}"))
+            });
+            let mut signature_path: Option<String> = None;
+            let signing_key = if let Some(path) = &co.signing_key_file {
+                let resolved_signature = co
+                    .signature_output
+                    .clone()
+                    .or_else(|| ciphertext_path.as_ref().map(|path| format!("{path}.sig")));
+                let resolved_signature = resolved_signature.ok_or(
+                    "--signature-output is required when encrypt-and-sign writes ciphertext to stdout",
+                )?;
+                if ciphertext_path.as_deref() == Some(resolved_signature.as_str()) {
+                    return Err("ciphertext and signature outputs must be different paths".into());
+                }
+                signing_cli::preflight_new_output(&resolved_signature, "signature output")?;
+                if let Some(path) = &ciphertext_path {
+                    signing_cli::preflight_new_output(path, "ciphertext output")?;
+                }
+                signature_path = Some(resolved_signature);
+                Some(signing_cli::load_signing_private_key(
+                    path,
+                    co.passphrase_fd,
+                )?)
+            } else {
+                if co.signature_output.is_some() || co.signature_armor {
+                    return Err("signature options require --signing-key for encryption".into());
+                }
+                None
+            };
+
+            let (src, mut dst, out_path) =
                 open_io(input_file.as_deref(), co.output_file.as_deref(), true)?;
-            let res = do_encrypt(src, dst, &co, &opts);
+            let res = if let Some(signing_key) = signing_key {
+                let mut rng = getrandom::SysRng;
+                let mut encryption_error: Option<Box<dyn std::error::Error>> = None;
+                let result = jfcrypt::signing::sign_with_writer(
+                    &signing_key,
+                    &mut dst,
+                    |tee| {
+                        do_encrypt(src, tee, &co, &opts).map_err(|error| {
+                            encryption_error = Some(error);
+                            jfcrypt::Error::crypto("encryption operation failed")
+                        })
+                    },
+                    &mut rng,
+                );
+                if let Some(error) = encryption_error {
+                    Err(error)
+                } else {
+                    match result {
+                        Ok(packet) => signing_cli::write_detached_packet(
+                            signature_path
+                                .as_deref()
+                                .expect("signature path is set with a signing key"),
+                            &packet,
+                            co.signature_armor,
+                        ),
+                        Err(error) => {
+                            let boxed: Box<dyn std::error::Error> = Box::new(error);
+                            Err(boxed)
+                        }
+                    }
+                }
+            } else {
+                do_encrypt(src, dst, &co, &opts)
+            };
             if res.is_err() {
                 remove_failed_output(out_path.as_deref());
             }

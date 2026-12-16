@@ -553,3 +553,335 @@ fn verify_signature_never_creates_an_output_file() {
     assert!(!output.status.success());
     assert!(!dir.join("forbidden.out").exists());
 }
+
+fn setup_plaintext_and_signing_key(dir: &Path) {
+    fs::write(dir.join("k.key"), [0x42u8; 32]).unwrap();
+    fs::write(
+        dir.join("data.bin"),
+        (0..100_000).map(|i| (i % 251) as u8).collect::<Vec<u8>>(),
+    )
+    .unwrap();
+    assert!(run(dir, &["--signing-keygen", "signer", "--no-passphrase"])
+        .status
+        .success());
+}
+
+fn assert_cli_signature(dir: &Path, signature: &str, data: &str) {
+    let output = run(
+        dir,
+        &[
+            "--verify-signature",
+            signature,
+            data,
+            "--verify-key=signer.pub",
+            &format!("--verify-key-fingerprint={}", signing_pin(dir)),
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn run_with_stdin(dir: &Path, args: &[&str], input: &[u8]) -> std::process::Output {
+    let mut child = command(dir, args);
+    child.stdin(Stdio::piped());
+    let mut child = child.spawn().unwrap();
+    use std::io::Write;
+    let _ = child.stdin.take().unwrap().write_all(input);
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn encrypt_file_creates_ciphertext_and_signature() {
+    let (_tmp, dir) = temp();
+    setup_plaintext_and_signing_key(&dir);
+    let output = run(
+        &dir,
+        &["-e", "-k=k.key", "--signing-key=signer.key", "data.bin"],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(dir.join("data.bin.jfc").is_file());
+    assert_cli_signature(&dir, "data.bin.jfc.sig", "data.bin.jfc");
+
+    let output = run(
+        &dir,
+        &[
+            "-e",
+            "-k=k.key",
+            "--signing-key=signer.key",
+            "--signature-output=empty.sig",
+            "--output=empty.jfc",
+            "--signature-armor",
+            "empty.bin",
+        ],
+    );
+    assert!(!output.status.success()); // The input does not exist; no outputs may survive.
+    assert!(!dir.join("empty.jfc").exists());
+    assert!(!dir.join("empty.sig").exists());
+
+    fs::write(dir.join("empty.bin"), []).unwrap();
+    let output = run(
+        &dir,
+        &[
+            "-e",
+            "-k=k.key",
+            "--signing-key=signer.key",
+            "--signature-output=empty.sig",
+            "--output=empty.jfc",
+            "--signature-armor",
+            "empty.bin",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_cli_signature(&dir, "empty.sig", "empty.jfc");
+}
+
+#[test]
+fn encrypt_stdout_requires_signature_output_before_reading_plaintext() {
+    let (_tmp, dir) = temp();
+    setup_plaintext_and_signing_key(&dir);
+    let output = run(&dir, &["-e", "-k=k.key", "--signing-key=signer.key"]);
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+
+    fs::write(dir.join("existing.sig"), b"sentinel").unwrap();
+    let output = run(
+        &dir,
+        &[
+            "-e",
+            "-k=k.key",
+            "--signing-key=signer.key",
+            "--signature-output=existing.sig",
+        ],
+    );
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert_eq!(fs::read(dir.join("existing.sig")).unwrap(), b"sentinel");
+
+    let output = run(
+        &dir,
+        &[
+            "-e",
+            "-k=k.key",
+            "--signing-key=signer.key",
+            "--signature-output=stdout.sig",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let signature = fs::read(dir.join("stdout.sig")).unwrap();
+    let packet = read_detached_signature(&mut Cursor::new(&signature)).unwrap();
+    let vk = decode_public_key(&fs::read(dir.join("signer.pub")).unwrap()).unwrap();
+    assert!(verify_reader(&vk, &mut Cursor::new(&output.stdout), &packet).unwrap());
+}
+
+#[test]
+fn tee_encryption_matches_sign_existing_verification() {
+    let (_tmp, dir) = temp();
+    setup_plaintext_and_signing_key(&dir);
+    fs::write(
+        dir.join("multi.bin"),
+        (0..(2 * 1024 * 1024 + 17))
+            .map(|i| (i % 251) as u8)
+            .collect::<Vec<u8>>(),
+    )
+    .unwrap();
+    let output = run(
+        &dir,
+        &[
+            "-e",
+            "-k=k.key",
+            "--signing-key=signer.key",
+            "--signature-output=multi.sig",
+            "--output=multi.jfc",
+            "multi.bin",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_cli_signature(&dir, "multi.sig", "multi.jfc");
+
+    let output = run(
+        &dir,
+        &[
+            "--detach-sign",
+            "multi.jfc",
+            "--signing-key=signer.key",
+            "--signature-output=second.sig",
+        ],
+    );
+    assert!(output.status.success());
+    assert_cli_signature(&dir, "second.sig", "multi.jfc");
+}
+
+#[test]
+fn signing_failure_removes_new_ciphertext_and_signature_when_signing_required() {
+    let (_tmp, dir) = temp();
+    setup_plaintext_and_signing_key(&dir);
+    fs::write(dir.join("bad.key"), [0u8; 32]).unwrap();
+    let output = run(
+        &dir,
+        &[
+            "-e",
+            "-k=k.key",
+            "--signing-key=bad.key",
+            "--output=bad.jfc",
+            "--signature-output=bad.sig",
+            "data.bin",
+        ],
+    );
+    assert!(!output.status.success());
+    assert!(!dir.join("bad.jfc").exists());
+    assert!(!dir.join("bad.sig").exists());
+
+    let output = run(
+        &dir,
+        &[
+            "-e",
+            "-k=k.key",
+            "--signing-key=signer.key",
+            "--output=post-sign.jfc",
+            "--signature-output=missing-parent/post-sign.sig",
+            "data.bin",
+        ],
+    );
+    assert!(!output.status.success());
+    assert!(!dir.join("post-sign.jfc").exists());
+    assert!(!dir.join("missing-parent/post-sign.sig").exists());
+}
+
+#[test]
+fn existing_outputs_and_symlinks_fail_before_plaintext_read() {
+    let (_tmp, dir) = temp();
+    setup_plaintext_and_signing_key(&dir);
+    let plaintext = fs::read(dir.join("data.bin")).unwrap();
+    fs::write(dir.join("data.bin.jfc.sig"), b"signature sentinel").unwrap();
+    let output = run(
+        &dir,
+        &["-e", "-k=k.key", "--signing-key=signer.key", "data.bin"],
+    );
+    assert!(!output.status.success());
+    assert!(!dir.join("data.bin.jfc").exists());
+    assert_eq!(
+        fs::read(dir.join("data.bin.jfc.sig")).unwrap(),
+        b"signature sentinel"
+    );
+    assert_eq!(fs::read(dir.join("data.bin")).unwrap(), plaintext);
+
+    fs::remove_file(dir.join("data.bin.jfc.sig")).unwrap();
+    fs::write(dir.join("data.bin.jfc"), b"ciphertext sentinel").unwrap();
+    let output = run(
+        &dir,
+        &["-e", "-k=k.key", "--signing-key=signer.key", "data.bin"],
+    );
+    assert!(!output.status.success());
+    assert_eq!(
+        fs::read(dir.join("data.bin.jfc")).unwrap(),
+        b"ciphertext sentinel"
+    );
+    assert!(!dir.join("data.bin.jfc.sig").exists());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        fs::remove_file(dir.join("data.bin.jfc")).unwrap();
+        fs::write(dir.join("target.sig"), b"target sentinel").unwrap();
+        symlink("target.sig", dir.join("data.bin.jfc.sig")).unwrap();
+        let output = run(
+            &dir,
+            &["-e", "-k=k.key", "--signing-key=signer.key", "data.bin"],
+        );
+        assert!(!output.status.success());
+        assert!(!dir.join("data.bin.jfc").exists());
+        assert_eq!(
+            fs::read(dir.join("target.sig")).unwrap(),
+            b"target sentinel"
+        );
+    }
+}
+
+#[test]
+fn unsigned_encryption_behavior_is_unchanged() {
+    let (_tmp, dir) = temp();
+    setup_plaintext_and_signing_key(&dir);
+    let output = run(
+        &dir,
+        &["-e", "-k=k.key", "--output=unsigned.jfc", "data.bin"],
+    );
+    assert!(output.status.success());
+    assert!(!dir.join("unsigned.jfc.sig").exists());
+    let output = run(
+        &dir,
+        &["-d", "-k=k.key", "--output=restored.bin", "unsigned.jfc"],
+    );
+    assert!(output.status.success());
+    assert_eq!(
+        fs::read(dir.join("restored.bin")).unwrap(),
+        fs::read(dir.join("data.bin")).unwrap()
+    );
+}
+
+#[test]
+fn encrypt_and_sign_supports_passphrase_xwing_and_base64() {
+    let (_tmp, dir) = temp();
+    setup_plaintext_and_signing_key(&dir);
+    assert!(run(&dir, &["--keygen", "recipient", "--no-passphrase"])
+        .status
+        .success());
+    let output = run(
+        &dir,
+        &[
+            "-e",
+            "--pubkey=recipient.pub",
+            "--signing-key=signer.key",
+            "--output=xwing.jfc",
+            "--signature-output=xwing.sig",
+            "-a",
+            "--signature-armor",
+            "data.bin",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_cli_signature(&dir, "xwing.sig", "xwing.jfc");
+
+    let output = run_with_stdin(
+        &dir,
+        &[
+            "-e",
+            "--signing-key=signer.key",
+            "--output=pass.jfc",
+            "--signature-output=pass.sig",
+            "--pass-fd=0",
+            "-m=1M",
+            "-i=1",
+            "data.bin",
+        ],
+        b"encryption passphrase\n",
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_cli_signature(&dir, "pass.sig", "pass.jfc");
+}
