@@ -1,0 +1,64 @@
+{
+  "upstream_commit": "c719d09ba78c58c8a2083f0967c23fafb2e088bc",
+  "modifications": "Selected only the named ML-DSA-87 groups; vector values are unchanged. Pretty-printed JSON formatting only.",
+  "upstream": [
+    {
+      "path": "ML-DSA-keyGen-FIPS204/internalProjection.json",
+      "url": "https://raw.githubusercontent.com/usnistgov/ACVP-Server/c719d09ba78c58c8a2083f0967c23fafb2e088bc/gen-val/json-files/ML-DSA-keyGen-FIPS204/internalProjection.json",
+      "sha256": "d4f2771fcb883f8cb77503b6e10416b0e2d4f7c20f5cd4998fa387a3b8ac9c8c"
+    },
+    {
+      "path": "ML-DSA-sigGen-FIPS204-tr1/internalProjection.json",
+      "url": "https://raw.githubusercontent.com/usnistgov/ACVP-Server/c719d09ba78c58c8a2083f0967c23fafb2e088bc/gen-val/json-files/ML-DSA-sigGen-FIPS204-tr1/internalProjection.json",
+      "sha256": "b2dc5c6a0659c5550385be95a711fbf324e42707dfc9dd7e048c0c322ad5421e"
+    },
+    {
+      "path": "ML-DSA-sigVer-FIPS204/internalProjection.json",
+      "url": "https://raw.githubusercontent.com/usnistgov/ACVP-Server/c719d09ba78c58c8a2083f0967c23fafb2e088bc/gen-val/json-files/ML-DSA-sigVer-FIPS204/internalProjection.json",
+      "sha256": "4854f7925098fab1a5d934ad9d18c7173588257fded326749977630d5fe9173a"
+    }
+  ],
+  "subsets": [
+    {
+      "path": "keygen.json",
+      "groups": [
+        3
+      ],
+      "cases": 25,
+      "sha256": "e24cf92509edd30eb03959602acf7c2ba33f503cb67dce33ab6fe8ef51586647",
+      "bytes": 379569
+    },
+    {
+      "path": "siggen.json",
+      "groups": [
+        9,
+        21,
+        33,
+        45
+      ],
+      "cases": 60,
+      "sha256": "33219f3903b52fb5a29cc0ca095449123f1f02a70a2d0b5817e5a801a49fa123",
+      "bytes": 1725933
+    },
+    {
+      "path": "sigver.json",
+      "groups": [
+        5,
+        11
+      ],
+      "cases": 30,
+      "sha256": "07781da340d3c8d7775952a7e278f2ef6a419185cc3a14a803c2b0eeb22e6300",
+      "bytes": 875737
+    }
+  ],
+  "rejection_table_source": {
+    "url": "https://pages.nist.gov/ACVP/draft-celi-acvp-ml-dsa.html",
+    "revision": "draft-celi-acvp-ml-dsa-01 (2026-12-14)",
+    "tables": [
+      "Table 1 (rejection cases)",
+      "Table 2 (rejection counts)"
+    ],
+    "extracted_sha256": "3341714b9e2acb6029c42e6e784b19b6f96664e8077d9589c40e570142c2c0ca",
+    "cases": 10
+  }
+}
