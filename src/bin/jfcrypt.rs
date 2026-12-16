@@ -12,7 +12,7 @@ use std::process::ExitCode;
 
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use jfcrypt::{
     decrypt, encrypt, fingerprint, generate_key_pair, parse_header, verify_file, verify_serial,
@@ -349,8 +349,10 @@ fn keysource_from_priv_bytes(bytes: &[u8]) -> Result<KeySource, Box<dyn std::err
         )
         .into());
     }
-    let sk: [u8; 32] = bytes.try_into().unwrap();
-    Ok(KeySource::from_xwing_private_key(&sk)?)
+    let mut sk: [u8; 32] = bytes.try_into().unwrap();
+    let result = KeySource::from_xwing_private_key(&sk);
+    sk.zeroize();
+    Ok(result?)
 }
 
 fn do_encrypt<R: Read, W: Write>(
@@ -448,7 +450,11 @@ fn acquire_decrypt_key(co: &CliOpts) -> Result<KeySource, Box<dyn std::error::Er
     if let Some(path) = &co.privkey_file {
         #[cfg(unix)]
         warn_if_permissive_privkey(path);
-        let mut data = fs::read(path).map_err(|e| format!("failed to read private key: {}", e))?;
+        // Zeroizing owns every private-key-bearing buffer from immediately
+        // after reading/decoding through every success and early-error path.
+        let data = Zeroizing::new(
+            fs::read(path).map_err(|e| format!("failed to read private key: {}", e))?,
+        );
         // Encrypted private key file starts with '{' (JSON header).
         let is_encrypted = {
             let trimmed = trim_ascii(&data);
@@ -459,25 +465,21 @@ fn acquire_decrypt_key(co: &CliOpts) -> Result<KeySource, Box<dyn std::error::Er
             let mut ks = KeySource::from_passphrase(&pass);
             pass.zeroize();
 
-            let mut dec = Vec::new();
-            decrypt(&mut dec, Cursor::new(&data), &mut ks)
+            let mut dec = Zeroizing::new(Vec::new());
+            decrypt(&mut *dec, Cursor::new(&*data), &mut ks)
                 .map_err(|e| format!("failed to decrypt private key: {}", e))?;
-            data.zeroize();
 
             let pk = keysource_from_priv_bytes(&dec)?;
-            dec.zeroize();
             return Ok(pk);
         }
-        let mut decoded = {
+        let decoded = Zeroizing::new({
             let trimmed = trim_ascii(&data);
             let s = std::str::from_utf8(trimmed)
                 .map_err(|e| format!("failed to decode private key: {}", e))?;
             B64.decode(s.trim())
                 .map_err(|e| format!("failed to decode private key: {}", e))?
-        };
-        data.zeroize();
+        });
         let pk = keysource_from_priv_bytes(&decoded)?;
-        decoded.zeroize();
         return Ok(pk);
     }
     if let Some(path) = &co.keyfile {
@@ -602,30 +604,17 @@ fn run_keygen(
     };
     sk.zeroize();
 
-    // Write the private key FIRST (0600). The reverse order can leave a
-    // usable .pub whose private key was never stored — anything encrypted
-    // to it would be permanently unrecoverable.
-    if let Err(e) = write_file_mode(&priv_path, 0o600, |f| f.write_all(&priv_contents)) {
-        priv_contents.zeroize();
-        let _ = fs::remove_file(&priv_path);
-        return Err(format!("failed to write private key: {}", e).into());
-    }
-    priv_contents.zeroize();
-
+    // Store the pair with ownership-aware rollback: a create_new collision
+    // must never delete a file won by another invocation. The private key is
+    // written first so a usable public key cannot be left without its private
+    // half; a later public-write failure removes only our new private file.
     let mut pub_b64 = B64.encode(&pub_bytes).into_bytes();
     pub_b64.push(b'\n');
-    let pub_res = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&pub_path)
-        .and_then(|mut pf| pf.write_all(&pub_b64));
-    if let Err(e) = pub_res {
-        // Remove both halves: a private key without its public key is
-        // harmless but useless, and leftovers block the retry.
-        let _ = fs::remove_file(&pub_path);
-        let _ = fs::remove_file(&priv_path);
-        return Err(format!("failed to write public key: {}", e).into());
+    if let Err(e) = write_keypair_files(&priv_path, &pub_path, &priv_contents, &pub_b64) {
+        priv_contents.zeroize();
+        return Err(format!("failed to write keypair: {}", e).into());
     }
+    priv_contents.zeroize();
 
     eprintln!("Public key:  {}", pub_path);
     if no_passphrase {
@@ -634,6 +623,25 @@ fn run_keygen(
         eprintln!("Private key: {} (passphrase-encrypted)", priv_path);
     }
     eprintln!("Fingerprint: {}", fingerprint(&pub_bytes));
+    Ok(())
+}
+
+/// Write a newly generated keypair without ever deleting a pre-existing
+/// file on a create_new collision. The private half uses 0600; the public
+/// half uses the ordinary 0666-before-umask default. Each lower-level write
+/// removes its own partial file only after a successful create; on a public
+/// failure, roll back only the private file created by this invocation.
+fn write_keypair_files(
+    priv_path: &str,
+    pub_path: &str,
+    priv_contents: &[u8],
+    pub_contents: &[u8],
+) -> io::Result<()> {
+    write_file_mode(priv_path, 0o600, |f| f.write_all(priv_contents))?;
+    if let Err(e) = write_file_mode(pub_path, 0o666, |f| f.write_all(pub_contents)) {
+        let _ = fs::remove_file(priv_path);
+        return Err(e);
+    }
     Ok(())
 }
 
@@ -649,7 +657,14 @@ fn write_file_mode<F: FnOnce(&mut std::fs::File) -> io::Result<()>>(
         .create_new(true)
         .mode(mode)
         .open(path)?;
-    f(&mut file)
+    let result = f(&mut file);
+    drop(file);
+    if result.is_err() {
+        // We reach cleanup only after create_new succeeded. An open failure
+        // returns above and must leave somebody else's existing file alone.
+        let _ = fs::remove_file(path);
+    }
+    result
 }
 
 #[cfg(not(unix))]
@@ -662,7 +677,14 @@ fn write_file_mode<F: FnOnce(&mut std::fs::File) -> io::Result<()>>(
         .write(true)
         .create_new(true)
         .open(path)?;
-    f(&mut file)
+    let result = f(&mut file);
+    drop(file);
+    if result.is_err() {
+        // We reach cleanup only after create_new succeeded. An open failure
+        // returns above and must leave somebody else's existing file alone.
+        let _ = fs::remove_file(path);
+    }
+    result
 }
 
 fn parse_memory(s: &str) -> Result<u32, String> {
@@ -1056,7 +1078,7 @@ complete -c jfcrypt -l output -d 'Output file' -r
 complete -c jfcrypt -s o -d 'Output file' -r
 "#;
 
-const MAN_PAGE: &str = r#".TH JFCRYPT 1 "" "jfcrypt" "User Commands"
+const MAN_PAGE: &str = r#".TH JFCRYPT 1 "2026-12-15" "jfcrypt 1.0.0" "User Commands"
 .SH NAME
 jfcrypt \- streaming authenticated encryption for large files
 .SH SYNOPSIS
@@ -1138,12 +1160,12 @@ Use a 32-byte keyfile instead of a passphrase.
 Encrypt with a hybrid public key produced by
 .BR \-\-keygen .
 .TP
-.BI \-pubkey\-fingerprint= FINGERPRINT
-Require the key loaded via the \-pubkey=PATH key to have exactly this
-fingerprint (the Fingerprint value printed by \-keygen). Colons and case
+.BI \-\-pubkey\-fingerprint= FINGERPRINT
+Require the key loaded via the \-\-pubkey=PATH key to have exactly this
+fingerprint (the Fingerprint value printed by \-\-keygen). Colons and case
 are ignored when comparing. If the key file has been substituted for another
 key, encryption aborts with an error instead of encrypting to the attacker's
-key. Requires \-pubkey.
+key. Requires \-\-pubkey.
 .TP
 .BI \-\-privkey= PATH
 Decrypt with a hybrid private key produced by
@@ -1157,13 +1179,21 @@ Used with
 .BR \-\-keygen :
 write the private key unencrypted.
 .TP
+.BI \-\-passphrase\-fd= FD
+Read the passphrase from file descriptor FD. Preferred for scripts because it
+avoids exposing the passphrase through shell history or the process
+environment.
+.TP
+.BI \-\-pass\-fd= FD
+Alias for
+.BR \-\-passphrase\-fd .
+.TP
 .BI \-\-completions " SHELL"
 Print a shell completion script (bash, zsh, or fish) to stdout.
 .TP
 .B \-\-man
 Print this man page (troff) to stdout.
 .SH EXAMPLES
-.PP
 Encrypt a file with a passphrase:
 .PP
 .RS
@@ -1217,7 +1247,10 @@ jfcrypt --memory=auto -e backup.tar
 .TP
 .B JFCRYPT_PASSPHRASE
 If set and non-empty, used as the passphrase instead of prompting. The
-variable is removed from the environment after being read.
+variable is removed from the environment after being read. For scripts,
+prefer
+.BR \-\-pass\-fd
+to avoid environment exposure.
 .SH FILES
 .TP
 .I *.jfc
@@ -1246,6 +1279,14 @@ an encrypted swap device when handling sensitive data.
 Each 1 MiB segment is independently authenticated; truncation and
 re-ordering are detected.
 .IP \(bu 2
+When decrypting to STDOUT, each authenticated segment may be emitted before
+later segments and the final marker are checked. A truncated file can thus
+produce a plaintext prefix even though jfcrypt exits nonzero. Failed file
+outputs are deleted, but stdout cannot be recalled. When whole-file
+completeness is required before processing, run
+.BR \-\-verify
+successfully first and do not replace the file between passes.
+.IP \(bu 2
 jfcrypt warns (on stderr) when a keyfile or private key file is group- or
 world-accessible; keep secret key material at mode 600.
 .IP \(bu 2
@@ -1264,3 +1305,57 @@ rather than mis-read.
 .SH AUTHORS
 The jfcrypt authors.
 "#;
+
+#[cfg(test)]
+mod keypair_write_tests {
+    use super::*;
+
+    #[test]
+    fn preexisting_private_key_survives_create_collision() {
+        let dir = tempfile::tempdir().unwrap();
+        let priv_path = dir.path().join("pair.key");
+        let pub_path = dir.path().join("pair.pub");
+        std::fs::write(&priv_path, b"original-private").unwrap();
+
+        let result = write_keypair_files(
+            priv_path.to_str().unwrap(),
+            pub_path.to_str().unwrap(),
+            b"replacement-private",
+            b"new-public",
+        );
+
+        assert!(result.is_err(), "create_new must reject the existing key");
+        assert_eq!(std::fs::read(&priv_path).unwrap(), b"original-private");
+        assert!(
+            !pub_path.exists(),
+            "a failed private write must not create a public key"
+        );
+    }
+
+    #[test]
+    fn raced_public_key_survives_and_new_private_is_cleaned_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let priv_path = dir.path().join("pair.key");
+        let pub_path = dir.path().join("pair.pub");
+        // Simulates another creator winning the public-path race after the
+        // caller's exists() pre-check but before its public create_new.
+        std::fs::write(&pub_path, b"other-creators-public").unwrap();
+
+        let result = write_keypair_files(
+            priv_path.to_str().unwrap(),
+            pub_path.to_str().unwrap(),
+            b"our-private",
+            b"our-public",
+        );
+
+        assert!(
+            result.is_err(),
+            "create_new must reject the raced public path"
+        );
+        assert_eq!(std::fs::read(&pub_path).unwrap(), b"other-creators-public");
+        assert!(
+            !priv_path.exists(),
+            "only this invocation's new private key is removed"
+        );
+    }
+}

@@ -99,5 +99,8 @@ clean:
 
 distclean: clean
 
+# Always invoke Cargo for the binary target. Cargo performs the real source
+# freshness check; letting make treat an existing binary as up to date can
+# silently install a stale executable after source files change.
 .PHONY: all build test check fmt install uninstall clean distclean \
-        completions bash-completion zsh-completion fish-completion
+        completions bash-completion zsh-completion fish-completion $(BIN)

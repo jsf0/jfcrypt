@@ -333,6 +333,7 @@ let (seed, pub_key) = generate_key_pair()?;
 
 ### Known limitations
 
+- Streaming decryption releases each segment after that segment's tag verifies, before the final segment is known. On stdout, a truncated/corrupted file can therefore yield a plaintext prefix even though jfcrypt later exits nonzero. Failed file outputs are deleted, but stdout cannot be recalled; when whole-file completeness is required before processing, run `--verify` successfully first (and do not replace the file between passes)
 - AES-256-GCM is not key-committing (a theoretical concern in raw-key mode with adversarial ciphertexts)
 - No key rotation or revocation mechanism -- generate new keys and re-encrypt if a key is compromised
 - The `rust-argon2` crate does not zeroize its internal scratch memory; pending upstream fix or migration to RustCrypto `argon2` when its `parallel` feature reaches stable

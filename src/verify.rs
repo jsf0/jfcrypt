@@ -70,56 +70,97 @@ pub struct SegmentSpan {
     pub last: bool,
 }
 
-/// The pure, fuzzable layout function: given the total ciphertext size,
-/// produce the exact segment table the streaming decryptor would derive
-/// by reading to EOF. The last (possibly only) segment is whatever remains
-/// after all leading segments that exactly fill their maximum wire size.
-///
-/// Errors mirror the streaming decryptor's behavior for streams shorter
-/// than a single tag.
-pub fn segment_table(ct_total: u64) -> Result<Vec<SegmentSpan>> {
+/// Compute the number of wire segments without materializing a segment table.
+/// This is the layout path used by whole-file verification, so a sparse file
+/// with millions of segments costs O(1) metadata rather than O(segments) RAM.
+pub fn segment_count(ct_total: u64) -> Result<u64> {
     if ct_total == 0 {
         return Err(Error::decrypt_failed(
             "truncated: no segment data (empty stream after headers)",
         ));
     }
-    let mut spans = Vec::new();
-    let mut remaining = ct_total;
-    let mut off: u64 = 0;
-    let mut index: u32 = 0;
-    // The Tink stream header shares the first 1 MiB segment, so the first
-    // segment's wire maximum is smaller.
-    let mut max = WIRE_FIRST_MAX as u64;
-    while remaining > max {
-        spans.push(SegmentSpan {
-            off,
-            len: max,
-            index,
-            last: false,
-        });
-        off += max;
-        remaining -= max;
-        index = index
-            .checked_add(1)
-            .ok_or_else(|| Error::decrypt_failed("segment index overflow (>4 PiB stream)"))?;
-        max = WIRE_MIDDLE_MAX as u64;
+
+    let first = WIRE_FIRST_MAX as u64;
+    let middle = WIRE_MIDDLE_MAX as u64;
+    let (segments, last_len) = if ct_total <= first {
+        (1u64, ct_total)
+    } else {
+        let after_first = ct_total - first;
+        let full_middle = after_first / middle;
+        let remainder = after_first % middle;
+        if remainder == 0 {
+            // The final full-size middle segment is positionally last.
+            (1 + full_middle, middle)
+        } else {
+            (2 + full_middle, remainder)
+        }
+    };
+
+    // Segment indices feed a u32 nonce field. Check the count before any
+    // cast, including the exclusive upper bound u32::MAX + 1.
+    if segments > u32::MAX as u64 + 1 {
+        return Err(Error::decrypt_failed(
+            "segment index overflow (>4 PiB stream)",
+        ));
     }
-    // `remaining` in [1, max] is the final segment. A remainder shorter
-    // than a tag can never authenticate; reject here exactly as the
-    // streaming decryptor does ("truncated segment").
-    if remaining < TAG_SIZE as u64 {
+    if last_len < TAG_SIZE as u64 {
         return Err(Error::decrypt_failed(format!(
             "truncated segment {} ({} bytes)",
-            index, remaining
+            segments - 1,
+            last_len
         )));
     }
-    spans.push(SegmentSpan {
+    Ok(segments)
+}
+
+/// Build one span after the total has been validated and `index` bounds have
+/// been checked. Keeping this arithmetic in one place makes the materialized
+/// test oracle and the constant-memory verifier use identical layout rules.
+fn segment_at_valid(ct_total: u64, index: u64, segments: u64) -> SegmentSpan {
+    let first = WIRE_FIRST_MAX as u64;
+    let middle = WIRE_MIDDLE_MAX as u64;
+    let off = if index == 0 {
+        0
+    } else {
+        first + (index - 1) * middle
+    };
+    let last = index + 1 == segments;
+    let len = if last {
+        ct_total - off
+    } else if index == 0 {
+        first
+    } else {
+        middle
+    };
+    SegmentSpan {
         off,
-        len: remaining,
-        index,
-        last: true,
-    });
-    Ok(spans)
+        len,
+        index: index as u32,
+        last,
+    }
+}
+
+/// Return one wire span by zero-based index, computing its position directly.
+pub fn segment_at(ct_total: u64, index: u64) -> Result<SegmentSpan> {
+    let segments = segment_count(ct_total)?;
+    if index >= segments {
+        return Err(Error::decrypt_failed(format!(
+            "segment index {} out of range ({} segments)",
+            index, segments
+        )));
+    }
+    Ok(segment_at_valid(ct_total, index, segments))
+}
+
+/// Materialize the exact segment table the streaming decryptor would derive
+/// by reading to EOF. This is a test/fuzz oracle and necessarily uses
+/// O(segments) memory; [`verify_file`] instead uses [`segment_count`] and
+/// [`segment_at`] directly so its metadata stays bounded.
+pub fn segment_table(ct_total: u64) -> Result<Vec<SegmentSpan>> {
+    let segments = segment_count(ct_total)?;
+    Ok((0..segments)
+        .map(|index| segment_at_valid(ct_total, index, segments))
+        .collect())
 }
 
 /// Summary of a successful verification.
@@ -212,8 +253,7 @@ fn verify_binary_at(path: &Path, data_base: u64, main_key: &[u8]) -> Result<Veri
     }
     let ct_total = total - HEADER_LEN as u64;
 
-    let spans = segment_table(ct_total)?;
-    let segments = spans.len() as u64;
+    let segments = segment_count(ct_total)?;
 
     // Derive the single whole-file segment key once. Workers each build
     // their own cipher instance from this read-only key.
@@ -221,18 +261,20 @@ fn verify_binary_at(path: &Path, data_base: u64, main_key: &[u8]) -> Result<Veri
     derive_segment_key(main_key, &salt, &mut derived);
 
     let workers = std::thread::available_parallelism()
-        .map(|n| n.get())
+        .map(|n| n.get() as u64)
         .unwrap_or(1)
-        .min(MAX_WORKERS)
-        .min(segments as usize)
-        .max(1);
+        .min(MAX_WORKERS as u64)
+        .min(segments)
+        .max(1) as usize;
 
     // Small streams: authenticate inline, no threads.
     if workers <= 1 {
         authenticate_range(
             path,
             data_base + HEADER_LEN as u64,
-            &spans,
+            ct_total,
+            0,
+            segments,
             &derived,
             &nonce_prefix,
         )
@@ -242,28 +284,29 @@ fn verify_binary_at(path: &Path, data_base: u64, main_key: &[u8]) -> Result<Veri
             ciphertext_bytes: ct_total,
         })
     } else {
-        let per = spans.len().div_ceil(workers);
-        let mut cursor = 0usize;
+        let per = segments.div_ceil(workers as u64);
+        let mut cursor = 0u64;
         std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(workers);
             for w in 0..workers {
                 let start = cursor;
                 cursor = if w == workers - 1 {
-                    spans.len()
+                    segments
                 } else {
-                    (start + per).min(spans.len())
+                    (start + per).min(segments)
                 };
                 if start == cursor {
                     continue;
                 }
-                let range = &spans[start..cursor];
                 let derived = &*derived;
                 let nonce_prefix = &nonce_prefix;
                 handles.push(scope.spawn(move || {
                     authenticate_range(
                         path,
                         data_base + HEADER_LEN as u64,
-                        range,
+                        ct_total,
+                        start,
+                        cursor,
                         derived,
                         nonce_prefix,
                     )
@@ -309,7 +352,9 @@ fn verify_binary_at(path: &Path, data_base: u64, main_key: &[u8]) -> Result<Veri
 fn authenticate_range(
     path: &Path,
     data_base: u64,
-    spans: &[SegmentSpan],
+    ct_total: u64,
+    start: u64,
+    end: u64,
     derived: &[u8; DERIVED_KEY_SIZE],
     nonce_prefix: &[u8; NONCE_PREFIX_LEN],
 ) -> std::result::Result<(), (u32, Error)> {
@@ -322,7 +367,8 @@ fn authenticate_range(
         )
     })?;
     let mut buf: Zeroizing<Vec<u8>> = Zeroizing::new(Vec::with_capacity(SEGMENT_SIZE));
-    for span in spans {
+    for index in start..end {
+        let span = segment_at(ct_total, index).map_err(|e| (index as u32, e))?;
         buf.clear();
         buf.resize(span.len as usize, 0u8);
         f.seek(SeekFrom::Start(data_base + span.off)).map_err(|e| {
@@ -491,5 +537,28 @@ mod tests {
                 "total={total} must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn arithmetic_layout_handles_sparse_file_without_materializing_spans() {
+        // A 4 TiB logical ciphertext has over four million wire segments.
+        // Verification must calculate this layout arithmetically, not build a
+        // multi-million-entry Vec before authenticating the first segment.
+        let total = 4 * 1024u64.pow(4);
+        let count = segment_count(total).unwrap();
+        assert!(count > 4_000_000);
+
+        let last = segment_at(total, count - 1).unwrap();
+        assert_eq!(last.index as u64, count - 1);
+        assert!(last.last);
+        assert_eq!(last.off + last.len, total);
+        assert!(last.len >= TAG_SIZE as u64);
+    }
+
+    #[test]
+    fn arithmetic_layout_rejects_overflow_without_iteration() {
+        // This used to be uncomputable in practice because segment_table()
+        // tried to allocate trillions of entries before reaching overflow.
+        assert!(segment_count(u64::MAX).is_err());
     }
 }
