@@ -2,7 +2,7 @@
 
 ## Status
 
-**Provider gate: GO — proceed with the planned jfcrypt integration.**
+**Implementation and release gates: PASS — validated jfcrypt ML-DSA-87 integration.**
 
 Evaluated on 2026-12-16 against RustCrypto `ml-dsa` **0.1.3** with the
 `zeroize` and `pkcs8` features, `getrandom` **0.4** with `sys_rng`, and
@@ -113,12 +113,61 @@ openssl pkeyutl -sign -rawin \
 ML-DSA interface buffers the message. The jfcrypt design uses FIPS 204
 external `mu` and fixed-size reads instead.
 
+## Integrated release validation (Tasks 2–13)
+
+The complete detached, attached, keyring, trust, and legacy workflows are now
+implemented and validated. Final results on 2026-12-16:
+
+- **168 unit/integration tests plus 1 doctest passed**, including every
+  detached-packet and attached-container truncation, deterministic random
+  packets, malformed streaming armor, wrong contexts/keys, mutation matrices,
+  trust substitution, output cleanup, and same-inode second-verification tests.
+- The unchanged historical CLI probe passed **35/35** checks. The new versioned
+  `tests/signature_cli_probes_v1.sh` passed **13/13** signature/keyring checks.
+- Two-way CLI/OpenSSL interoperability passed: OpenSSL signed data accepted by
+  jfcrypt and a jfcrypt detached signature accepted by OpenSSL using the exact
+  application context.
+- Eight Valgrind workloads covering detached encrypt/sign/verify/restore,
+  attached sign/restore, and keyring import/trust/list reported **0 definite,
+  0 indirect, and 0 possible losses; 0 errors** in every log.
+- `cargo audit` scanned **133 dependencies** with no vulnerabilities. Semgrep
+  ran **51 rules on 17 source targets with 0 findings**. Gitleaks Git-history
+  and filesystem scans both reported **0 leaks** after narrowly allowlisting
+  public NIST `keyHash` values and Cargo `target/` metadata; the allowlist is
+  documented in `.gitleaks.toml`.
+
+### 1 GiB resource matrix
+
+All rows performed real signing/verification and, where applicable, bound
+restoration with exact plaintext comparison. Values are peak RSS in KiB.
+
+| Operation | Binary | Armored |
+|---|---:|---:|
+| Detached sign | 3,604 | 3,616 |
+| Detached public verify | 3,368 | 3,420 |
+| Detached bound decrypt | 6,300 | — |
+| Attached sign | 3,808 | 3,412 |
+| Attached public verify | 3,340 | 3,068 |
+| Attached bound decrypt | 6,348 | 6,216 |
+
+Attached armored inspection retained only the fixed **64 KiB + 20** trailing
+window. Payload readers prevented the AEAD parser from consuming the packet or
+trailer. Separate tests proved that pathname replacement cannot change an
+already-open artifact and that same-inode substitution with different valid
+AEAD ciphertext fails the second signature check.
+
 ## Decision and remaining limitations
 
-All Task 1 gates passed, so integration may proceed. This is a **go decision
-for implementation**, not certification or an independent security audit.
+The planned implementation and release gates are complete. This is a validated
+integration, **not certification or an independent cryptographic audit**.
 RustCrypto's audit warning remains material. ACVP expanded-key encodings were
 compared only as test output; production remains seed-only. Deterministic and
-fixed-RNG paths are test-only. Attached/detached protocol behavior, keyring
-trust, output cleanup, and legacy CLI compatibility still require their own
-planned tests and release gates.
+fixed-RNG paths are test-only. X-Wing encryption remains X25519 + ML-KEM-768;
+no ML-KEM-1024 migration is implied by this signature release.
+
+Operationally, a hot signing writer can still produce valid-looking backups if
+it is compromised. Keep signing private keys protected with high-entropy
+passphrases delivered by file descriptor, distribute verification SPKI and full
+fingerprints separately from uploaded artifacts, and use bound restore for
+recovery automation. Offline/hardware-backed signing offers a stronger boundary
+when available.

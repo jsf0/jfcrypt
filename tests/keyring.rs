@@ -462,3 +462,27 @@ fn delete_secret_key_requires_explicit_secret_operation() {
         .with_extension("der")
         .exists());
 }
+
+#[test]
+fn trust_file_substitution_and_symlinked_entries_fail_closed() {
+    let (_tmp, dir) = temp();
+    let pin = setup_signed(&dir);
+    assert!(import_public(&dir).status.success());
+    assert!(kr(&dir, &["--trust-key", &pin]).status.success());
+    assert!(verify_with_keyring(&dir).status.success());
+
+    let trust_path = dir.join("ring/trust").join(&pin);
+    fs::write(&trust_path, b"trusted").unwrap();
+    assert!(!verify_with_keyring(&dir).status.success());
+    fs::write(&trust_path, b"trusted\n").unwrap();
+    assert!(verify_with_keyring(&dir).status.success());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let public_path = dir.join("ring/public").join(&pin).with_extension("der");
+        fs::remove_file(&public_path).unwrap();
+        symlink(dir.join("signer.pub"), &public_path).unwrap();
+        assert!(!verify_with_keyring(&dir).status.success());
+    }
+}

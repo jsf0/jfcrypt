@@ -112,3 +112,35 @@ fn constructor_rejects_wrong_lengths() {
     assert!(SignatureSuite::from_id(0).is_err());
     assert_eq!(SignatureSuite::from_id(1).unwrap(), SignatureSuite::MlDsa87);
 }
+
+#[test]
+fn every_truncation_and_deterministic_random_packet_is_rejected() {
+    let encoded = valid_packet().encode();
+    for length in 0..encoded.len() {
+        assert!(
+            read_detached_signature(&mut Cursor::new(&encoded[..length])).is_err(),
+            "truncation at {length} must fail"
+        );
+    }
+
+    let mut state = 0x6a09e667f3bcc909u64;
+    for length in [
+        0,
+        1,
+        77,
+        78,
+        100,
+        4705,
+        DETACHED_PACKET_CAP,
+        DETACHED_PACKET_CAP + 1,
+    ] {
+        let mut random = vec![0u8; length];
+        for byte in &mut random {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            *byte = state as u8;
+        }
+        assert!(read_detached_signature(&mut Cursor::new(&random)).is_err());
+    }
+}

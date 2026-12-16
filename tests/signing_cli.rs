@@ -1428,3 +1428,49 @@ fn legacy_decrypt_without_require_signature_is_unchanged() {
         fs::read(dir.join("data.bin")).unwrap()
     );
 }
+
+#[test]
+fn attached_valid_signature_over_bad_gcm_deletes_partial_plaintext() {
+    let (_tmp, dir) = temp();
+    prepare_signed_encryption(&dir);
+    let mut ciphertext = fs::read(dir.join("data.bin.jfc")).unwrap();
+    let index = ciphertext.len() - 2;
+    ciphertext[index] ^= 1;
+    fs::write(dir.join("attached-gcm.jfc"), ciphertext).unwrap();
+    assert!(run(
+        &dir,
+        &["--sign", "attached-gcm.jfc", "--signing-key=signer.key",],
+    )
+    .status
+    .success());
+    let output = run(
+        &dir,
+        &[
+            "-d",
+            "-k=k.key",
+            "attached-gcm.jfc.signed",
+            "--verify-key=signer.pub",
+            &format!("--verify-key-fingerprint={}", signing_pin(&dir)),
+            "--output=attached-gcm.bin",
+        ],
+    );
+    assert!(!output.status.success());
+    assert!(!dir.join("attached-gcm.bin").exists());
+}
+
+#[test]
+fn attached_output_write_failure_leaves_no_partial_container() {
+    let (_tmp, dir) = temp();
+    prepare_signed_encryption(&dir);
+    let output = run(
+        &dir,
+        &[
+            "--sign",
+            "data.bin.jfc",
+            "--signing-key=signer.key",
+            "--signed-output=missing-parent/out.signed",
+        ],
+    );
+    assert!(!output.status.success());
+    assert!(!dir.join("missing-parent/out.signed").exists());
+}

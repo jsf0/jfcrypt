@@ -261,3 +261,19 @@ fn attached_second_verification_detects_same_inode_mutation() {
     assert!(payload.is_exhausted());
     assert_eq!(output, plaintext_b);
 }
+
+#[test]
+fn every_attached_truncation_is_rejected_without_large_allocation() {
+    let sk = generate_signing_key().unwrap();
+    let original = binary_container(b"small attached payload", &sk);
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("truncated.signed");
+    for length in 0..original.len() {
+        fs::write(&path, &original[..length]).unwrap();
+        let mut file = fs::File::open(&path).unwrap();
+        assert!(
+            inspect_attached(&mut file).is_err(),
+            "attached truncation at {length} must fail"
+        );
+    }
+}

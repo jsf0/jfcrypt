@@ -1,0 +1,6 @@
+# Gitleaks allowlists for verified non-secret material only.
+[allowlist]
+description = "Exclude Cargo artifacts and public NIST expected keyHash values; all other candidates remain findings"
+paths = ['(?:^|/)target/']
+regexTarget = "match"
+regexes = ['"keyHash":\s*"[A-Fa-f0-9]{64}"']
