@@ -1073,6 +1073,143 @@ fn second_signature_or_gcm_failure_deletes_partial_plaintext() {
     assert!(!dir.join("gcm-failure.bin").exists());
 }
 
+fn verify_attached_with_pin(dir: &Path, artifact: &str) -> std::process::Output {
+    run(
+        dir,
+        &[
+            "--verify-signature",
+            artifact,
+            "--verify-key=signer.pub",
+            &format!("--verify-key-fingerprint={}", signing_pin(dir)),
+        ],
+    )
+}
+
+#[test]
+fn sign_defaults_to_signed_and_signed_asc_names() {
+    let (_tmp, dir) = temp();
+    prepare_signed_encryption(&dir);
+    let output = run(
+        &dir,
+        &["--sign", "data.bin.jfc", "--signing-key=signer.key"],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(dir.join("data.bin.jfc.signed").is_file());
+    assert!(verify_attached_with_pin(&dir, "data.bin.jfc.signed")
+        .status
+        .success());
+
+    let output = run(
+        &dir,
+        &["--sign", "data.bin.jfc", "--signing-key=signer.key", "-a"],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(dir.join("data.bin.jfc.signed.asc").is_file());
+    assert!(verify_attached_with_pin(&dir, "data.bin.jfc.signed.asc")
+        .status
+        .success());
+}
+
+#[test]
+fn signed_output_works_during_encryption() {
+    let (_tmp, dir) = temp();
+    setup_plaintext_and_signing_key(&dir);
+    let output = run(
+        &dir,
+        &[
+            "-e",
+            "-k=k.key",
+            "--signing-key=signer.key",
+            "--signed-output=encrypted.signed",
+            "data.bin",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!dir.join("encrypted.signed.sig").exists());
+    assert!(verify_attached_with_pin(&dir, "encrypted.signed")
+        .status
+        .success());
+    let output = run(
+        &dir,
+        &[
+            "-d",
+            "-k=k.key",
+            "encrypted.signed",
+            "--verify-key=signer.pub",
+            &format!("--verify-key-fingerprint={}", signing_pin(&dir)),
+            "--output=attached-restored.bin",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        fs::read(dir.join("attached-restored.bin")).unwrap(),
+        fs::read(dir.join("data.bin")).unwrap()
+    );
+}
+
+#[test]
+fn attached_untrusted_or_bad_signature_fails_before_plaintext_creation() {
+    let (_tmp, dir) = temp();
+    prepare_signed_encryption(&dir);
+    assert!(run(
+        &dir,
+        &["--sign", "data.bin.jfc", "--signing-key=signer.key"]
+    )
+    .status
+    .success());
+    assert!(
+        run(&dir, &["--import", "signer.pub", "--jfcrypt-home=ring"])
+            .status
+            .success()
+    );
+    let output = run(
+        &dir,
+        &[
+            "-d",
+            "-k=k.key",
+            "data.bin.jfc.signed",
+            "--jfcrypt-home=ring",
+            "--output=untrusted.bin",
+        ],
+    );
+    assert!(!output.status.success());
+    assert!(!dir.join("untrusted.bin").exists());
+
+    let mut bad = fs::read(dir.join("data.bin.jfc.signed")).unwrap();
+    let index = bad.len() - 21;
+    bad[index] ^= 1;
+    fs::write(dir.join("bad.signed"), bad).unwrap();
+    let output = run(
+        &dir,
+        &[
+            "-d",
+            "-k=k.key",
+            "bad.signed",
+            "--verify-key=signer.pub",
+            &format!("--verify-key-fingerprint={}", signing_pin(&dir)),
+            "--output=bad.bin",
+        ],
+    );
+    assert!(!output.status.success());
+    assert!(!dir.join("bad.bin").exists());
+}
+
 #[test]
 fn legacy_decrypt_without_require_signature_is_unchanged() {
     let (_tmp, dir) = temp();

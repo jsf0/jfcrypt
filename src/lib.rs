@@ -32,6 +32,7 @@ pub mod header;
 pub mod keyring;
 pub mod keysource;
 pub mod signature_format;
+pub mod signed_container;
 pub mod signing;
 pub mod verify;
 pub mod xwing;

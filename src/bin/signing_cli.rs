@@ -1,13 +1,19 @@
 //! Signing-key CLI operations.
 
-use jfcrypt::armor::{armor_decode, armor_encode, ArmorType, MAX_ARMORED_PACKET};
+use jfcrypt::armor::{
+    armor_decode, armor_encode, ArmorType, StreamingArmorWriter, MAX_ARMORED_PACKET,
+};
 use jfcrypt::keyring::Keyring;
 use jfcrypt::signature_format::{decode_detached_signature, DetachedSignature};
+use jfcrypt::signed_container::{
+    inspect_attached, open_attached_payload, verify_attached_payload, AttachedInspection,
+    SignedContainerWriter,
+};
 use jfcrypt::signing::{
     decode_private_key, decode_public_key, decrypt_private_key, encode_private_key,
-    encode_public_key, generate_signing_key, protect_private_key, sign_reader, signing_fingerprint,
-    signing_key_id, verify_reader, verify_signing_fingerprint, verify_with_reader, verifying_key,
-    MlDsaSigningKey, MlDsaVerifyingKey,
+    encode_public_key, generate_signing_key, protect_private_key, sign_reader, sign_with_writer,
+    signing_fingerprint, signing_key_id, verify_reader, verify_signing_fingerprint,
+    verify_with_reader, verifying_key, MlDsaSigningKey, MlDsaVerifyingKey,
 };
 use jfcrypt::{decrypt, Format, KeySource, Options};
 use std::fs;
@@ -15,7 +21,10 @@ use std::io::{Read, Seek, Write};
 use std::path::Path;
 use zeroize::{Zeroize, Zeroizing};
 
-use super::{get_passphrase, get_passphrase_with_confirm, write_file_mode, write_keypair_files};
+use super::{
+    do_encrypt, get_passphrase, get_passphrase_with_confirm, write_file_mode, write_keypair_files,
+    CliOpts,
+};
 
 pub(crate) fn run_signing_keygen(
     key_name: &str,
@@ -284,4 +293,201 @@ pub(crate) fn decrypt_verified<W: Write>(
     eprintln!("Key ID: {}", signing_fingerprint(public_key)?);
     eprintln!("OK: ML-DSA-87 signature verified through bound decryption");
     Ok(())
+}
+
+fn write_attached_stream<R: Read, W: Write>(
+    input: &mut R,
+    signing_key: &MlDsaSigningKey,
+    destination: &mut W,
+) -> jfcrypt::errors::Result<()> {
+    let mut container = SignedContainerWriter::new(destination)?;
+    let mut rng = getrandom::SysRng;
+    let packet = sign_with_writer(
+        signing_key,
+        &mut container,
+        |writer| {
+            std::io::copy(input, writer).map_err(jfcrypt::Error::from_io)?;
+            Ok(())
+        },
+        &mut rng,
+    )?;
+    container.finish(&packet)
+}
+
+fn write_encrypting_attached_stream<R: Read, W: Write>(
+    input: &mut R,
+    signing_key: &MlDsaSigningKey,
+    destination: &mut W,
+    co: &CliOpts,
+    opts: &Options,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut container = SignedContainerWriter::new(destination)?;
+    let mut rng = getrandom::SysRng;
+    let mut encryption_error: Option<Box<dyn std::error::Error>> = None;
+    let result = sign_with_writer(
+        signing_key,
+        &mut container,
+        |writer| {
+            do_encrypt(input, writer, co, opts).map_err(|error| {
+                encryption_error = Some(error);
+                jfcrypt::Error::crypto("encryption operation failed")
+            })
+        },
+        &mut rng,
+    );
+    if let Some(error) = encryption_error {
+        return Err(error);
+    }
+    let packet = result?;
+    container.finish(&packet)?;
+    Ok(())
+}
+
+pub(crate) fn encrypt_attached<R: Read, W: Write>(
+    input: &mut R,
+    signing_key: &MlDsaSigningKey,
+    destination: &mut W,
+    armored: bool,
+    co: &CliOpts,
+    opts: &Options,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if armored {
+        let mut armor = StreamingArmorWriter::new(destination, ArmorType::SignedCiphertext)?;
+        write_encrypting_attached_stream(input, signing_key, &mut armor, co, opts)?;
+        armor.finish()?;
+    } else {
+        write_encrypting_attached_stream(input, signing_key, destination, co, opts)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn run_attached_sign_with_key(
+    input_path: &str,
+    signing_key: &MlDsaSigningKey,
+    output_path: Option<&str>,
+    armored: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let output_path = output_path
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("{input_path}.signed{}", if armored { ".asc" } else { "" }));
+    preflight_new_output(&output_path, "attached signature output")?;
+    write_file_mode(&output_path, 0o666, |destination| {
+        let result = (|| {
+            let mut input = fs::File::open(input_path)?;
+            if armored {
+                let mut armor =
+                    StreamingArmorWriter::new(destination, ArmorType::SignedCiphertext)?;
+                write_attached_stream(&mut input, signing_key, &mut armor)?;
+                armor.finish()?;
+            } else {
+                write_attached_stream(&mut input, signing_key, destination)?;
+            }
+            Ok::<(), jfcrypt::Error>(())
+        })();
+        result.map_err(std::io::Error::other)
+    })?;
+    eprintln!("Attached signature: {output_path}");
+    Ok(())
+}
+
+pub(crate) fn run_verify_attached(
+    data_path: &str,
+    verifying_key_path: &str,
+    pinned_fingerprint: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut data = fs::File::open(data_path)?;
+    let inspection = inspect_attached(&mut data)?;
+    let public_der = read_capped_regular_file(verifying_key_path, PUBLIC_KEY_FILE_CAP)?;
+    let public_key = decode_public_key(&public_der)?;
+    verify_signing_fingerprint(&public_key, pinned_fingerprint)?;
+    if inspection.packet.key_id() != &signing_key_id(&public_key)? {
+        return Err("attached packet key ID does not match the pinned verification key".into());
+    }
+    if !verify_attached_payload(&mut data, &inspection, &public_key)? {
+        return Err("attached ML-DSA-87 signature verification failed".into());
+    }
+    eprintln!("Key ID: {}", signing_fingerprint(&public_key)?);
+    eprintln!("OK: ML-DSA-87 attached signature verified");
+    Ok(())
+}
+
+pub(crate) fn run_verify_attached_trusted(
+    data_path: &str,
+    ring: &Keyring,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut data = fs::File::open(data_path)?;
+    let inspection = inspect_attached(&mut data)?;
+    let public_key = ring.trusted_public_key(inspection.packet.key_id())?;
+    if !verify_attached_payload(&mut data, &inspection, &public_key)? {
+        return Err("attached ML-DSA-87 signature verification failed".into());
+    }
+    eprintln!("Key ID: {}", signing_fingerprint(&public_key)?);
+    eprintln!("OK: ML-DSA-87 attached signature verified");
+    Ok(())
+}
+
+pub(crate) fn open_attached_verified(
+    data_path: &str,
+    verifying_key_path: &str,
+    pinned_fingerprint: &str,
+) -> Result<(fs::File, AttachedInspection, MlDsaVerifyingKey), Box<dyn std::error::Error>> {
+    let mut data = fs::File::open(data_path)?;
+    let inspection = inspect_attached(&mut data)?;
+    let public_der = read_capped_regular_file(verifying_key_path, PUBLIC_KEY_FILE_CAP)?;
+    let public_key = decode_public_key(&public_der)?;
+    verify_signing_fingerprint(&public_key, pinned_fingerprint)?;
+    if inspection.packet.key_id() != &signing_key_id(&public_key)? {
+        return Err("attached packet key ID does not match the pinned verification key".into());
+    }
+    if !verify_attached_payload(&mut data, &inspection, &public_key)? {
+        return Err("attached ML-DSA-87 signature verification failed before decryption".into());
+    }
+    Ok((data, inspection, public_key))
+}
+
+pub(crate) fn open_attached_verified_trusted(
+    data_path: &str,
+    ring: &Keyring,
+) -> Result<(fs::File, AttachedInspection, MlDsaVerifyingKey), Box<dyn std::error::Error>> {
+    let mut data = fs::File::open(data_path)?;
+    let inspection = inspect_attached(&mut data)?;
+    let public_key = ring.trusted_public_key(inspection.packet.key_id())?;
+    if !verify_attached_payload(&mut data, &inspection, &public_key)? {
+        return Err("attached ML-DSA-87 signature verification failed before decryption".into());
+    }
+    Ok((data, inspection, public_key))
+}
+
+pub(crate) fn decrypt_attached_verified<W: Write>(
+    data: &mut fs::File,
+    inspection: &AttachedInspection,
+    public_key: &MlDsaVerifyingKey,
+    destination: &mut W,
+    key: &mut KeySource,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut payload = open_attached_payload(data, inspection)?;
+    let valid = verify_with_reader(public_key, &mut payload, &inspection.packet, |reader| {
+        decrypt(&mut *destination, reader, key)
+    })?;
+    if !valid || !payload.is_exhausted() {
+        return Err("second attached ML-DSA-87 check failed".into());
+    }
+    destination.flush()?;
+    eprintln!("Key ID: {}", signing_fingerprint(public_key)?);
+    eprintln!("OK: ML-DSA-87 attached signature verified through bound decryption");
+    Ok(())
+}
+
+pub(crate) fn is_attached_path(path: &str) -> bool {
+    let mut file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(_) => return false,
+    };
+    let mut prefix = [0u8; 8];
+    match file.read(&mut prefix) {
+        Ok(8) => {
+            prefix == *jfcrypt::signed_container::ATTACHED_MAGIC || prefix.starts_with(b"-----BEG")
+        }
+        Ok(_) | Err(_) => false,
+    }
 }
