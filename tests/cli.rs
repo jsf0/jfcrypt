@@ -52,6 +52,99 @@ fn mode_of(path: &Path) -> u32 {
     }
 }
 
+#[cfg(unix)]
+fn assert_prompt_sigint_leaves_no_output(mut child: std::process::Child, output: &Path) {
+    // No passphrase bytes are written: the child is blocked in the fd read.
+    // Give it time to reach that read, then deliver the CLI's Ctrl-C signal.
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    let existed_while_waiting = output.exists();
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "child exited before the prompt-time interruption"
+    );
+    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGINT) }, 0);
+    let result = child.wait_with_output().unwrap();
+    let existed_after_sigint = output.exists();
+    assert!(!result.status.success(), "SIGINT must not report success");
+    assert!(
+        !existed_while_waiting,
+        "output was created before the passphrase arrived"
+    );
+    assert!(
+        !existed_after_sigint,
+        "output remained after SIGINT at the passphrase prompt"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn encrypt_prompt_sigint_leaves_no_output() {
+    let (_tmp, dir) = temp();
+    std::fs::write(dir.join("interrupt.txt"), b"do not create ciphertext yet\n").unwrap();
+    let child = jfcrypt(
+        &dir,
+        &[
+            "-e",
+            "-m=1M",
+            "-i=1",
+            "--pass-fd=0",
+            "-o=interrupt.jfc",
+            "interrupt.txt",
+        ],
+    )
+    .stdin(Stdio::piped())
+    .spawn()
+    .unwrap();
+    assert_prompt_sigint_leaves_no_output(child, &dir.join("interrupt.jfc"));
+}
+
+#[test]
+#[cfg(unix)]
+fn decrypt_prompt_sigint_leaves_no_output() {
+    let (_tmp, dir) = temp();
+    encrypt_with_pass(&dir, "interrupt.txt");
+    let child = jfcrypt(
+        &dir,
+        &["-d", "--pass-fd=0", "-o=interrupt.out", "interrupt.txt.jfc"],
+    )
+    .stdin(Stdio::piped())
+    .spawn()
+    .unwrap();
+    assert_prompt_sigint_leaves_no_output(child, &dir.join("interrupt.out"));
+}
+
+#[test]
+fn encrypt_rejects_extra_input_files_without_output() {
+    let (_tmp, dir) = temp();
+    std::fs::write(dir.join("first.txt"), b"first\n").unwrap();
+    std::fs::write(dir.join("second.txt"), b"second\n").unwrap();
+    std::fs::write(dir.join("k.key"), [0u8; 32]).unwrap();
+    let output = jfcrypt(&dir, &["-e", "-k=k.key", "first.txt", "second.txt"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "extra input file was ignored");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("at most one input file"));
+    assert!(!dir.join("first.txt.jfc").exists());
+    assert!(!dir.join("second.txt.jfc").exists());
+}
+
+#[test]
+fn decrypt_rejects_extra_input_files_without_output() {
+    let (_tmp, dir) = temp();
+    encrypt_with_pass(&dir, "first.txt");
+    std::fs::write(dir.join("second.txt"), b"second\n").unwrap();
+    let output = jfcrypt(
+        &dir,
+        &["-d", "-o=restored.txt", "first.txt.jfc", "second.txt"],
+    )
+    .env("JFCRYPT_PASSPHRASE", PASS)
+    .output()
+    .unwrap();
+    assert!(!output.status.success(), "extra input file was ignored");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("at most one input file"));
+    assert!(!dir.join("restored.txt").exists());
+}
+
 #[test]
 fn pass_fd_roundtrip() {
     let (_tmp, dir) = temp();

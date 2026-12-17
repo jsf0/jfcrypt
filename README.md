@@ -452,6 +452,8 @@ let (seed, pub_key) = generate_key_pair()?;
 - Use `--pass-fd=N` instead of `JFCRYPT_PASSPHRASE` to avoid passphrase leakage to shell history
 - Passphrases read from a file descriptor are capped at 64 KiB; longer input is rejected
 - Decrypted output files are created with mode `600` (owner-only) on Unix; ciphertext outputs follow the process umask
+- Ordinary file outputs are checked before passphrase entry but created lazily on the first output write; cancelling credential acquisition leaves no placeholder file. Ordinary error returns delete only partial outputs created by that invocation
+- An external signal after output writing has begun can bypass normal error cleanup and leave a partial file; remove that file before retrying
 - jfcrypt warns on stderr when a keyfile or private key file is group/world-accessible; keep secret key material at mode `600`
 - Consider disabling swap or using encrypted swap when handling sensitive data
 - File size is not hidden -- ciphertext length reveals plaintext length to within 16 bytes

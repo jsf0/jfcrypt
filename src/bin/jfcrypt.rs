@@ -205,6 +205,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     match command.as_str() {
         "--encrypt" | "-e" => {
+            if co.positional.len() > 1 {
+                return Err("--encrypt accepts at most one input file".into());
+            }
             if co.privkey_file.is_some() {
                 return Err("--privkey cannot be used with --encrypt, use --pubkey".into());
             }
@@ -235,8 +238,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     keyring_cli::selected_private_key(&co)?
                         .ok_or("--local-user did not select a private signing key")?
                 };
-                let (mut src, mut dst, out_path) =
-                    open_io(input_file.as_deref(), Some(signed_output), true)?;
+                let (mut src, mut dst) = open_io(input_file.as_deref(), Some(signed_output), true)?;
                 let result = signing_cli::encrypt_attached(
                     &mut src,
                     &signing_key,
@@ -246,7 +248,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     &opts,
                 );
                 if result.is_err() {
-                    remove_failed_output(out_path.as_deref());
+                    dst.remove_failed_output();
                 }
                 return result;
             }
@@ -281,8 +283,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 None
             };
 
-            let (src, mut dst, out_path) =
-                open_io(input_file.as_deref(), co.output_file.as_deref(), true)?;
+            let (src, mut dst) = open_io(input_file.as_deref(), co.output_file.as_deref(), true)?;
             let res = if let Some(signing_key) = signing_key {
                 let mut rng = getrandom::SysRng;
                 let mut encryption_error: Option<Box<dyn std::error::Error>> = None;
@@ -315,14 +316,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
             } else {
-                do_encrypt(src, dst, &co, &opts)
+                do_encrypt(src, &mut dst, &co, &opts)
             };
             if res.is_err() {
-                remove_failed_output(out_path.as_deref());
+                dst.remove_failed_output();
             }
             res?;
         }
         "--decrypt" | "-d" => {
+            if co.positional.len() > 1 {
+                return Err("--decrypt accepts at most one input file".into());
+            }
             if co.pubkey_file.is_some() {
                 return Err("--pubkey cannot be used with --decrypt, use --privkey".into());
             }
@@ -429,11 +433,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                             .into(),
                     );
                 }
-                let (src, dst, out_path) =
+                let (src, mut dst) =
                     open_io(input_file.as_deref(), co.output_file.as_deref(), false)?;
-                let res = do_decrypt(src, dst, &co);
+                let res = do_decrypt(src, &mut dst, &co);
                 if res.is_err() {
-                    remove_failed_output(out_path.as_deref());
+                    dst.remove_failed_output();
                 }
                 res?;
             }
@@ -669,38 +673,94 @@ impl Read for In {
 
 enum Out {
     Stdout,
-    File(std::fs::File),
+    File {
+        path: String,
+        encrypting: bool,
+        file: Option<std::fs::File>,
+    },
 }
-impl Write for Out {
-    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
-        match self {
-            Out::Stdout => io::stdout().write(b),
-            Out::File(f) => f.write(b),
+
+impl Out {
+    fn pending_file(path: String, encrypting: bool) -> Self {
+        Out::File {
+            path,
+            encrypting,
+            file: None,
         }
     }
-    fn flush(&mut self) -> io::Result<()> {
-        match self {
-            Out::Stdout => io::stdout().flush(),
-            Out::File(f) => f.flush(),
+
+    /// Close and remove this output only if this invocation created it.
+    /// Closing first is required for unlink to work on Windows.
+    fn remove_failed_output(&mut self) {
+        if let Out::File { path, file, .. } = self {
+            if file.is_some() {
+                drop(file.take());
+                let _ = fs::remove_file(path);
+            }
         }
     }
 }
 
-/// Open input/output streams. The third element is the path of the output
-/// file we created (always with `create_new`), so the caller can remove it
-/// if the operation fails; `None` when writing to stdout.
+impl Write for Out {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        match self {
+            Out::Stdout => io::stdout().write(b),
+            Out::File {
+                path,
+                encrypting,
+                file,
+            } => {
+                if file.is_none() {
+                    *file = Some(create_output_file(path, *encrypting).map_err(|error| {
+                        io::Error::new(
+                            error.kind(),
+                            format!("failed to create output file: {error}"),
+                        )
+                    })?);
+                }
+                file.as_ref().expect("pending file initialized").write(b)
+            }
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Out::Stdout => io::stdout().flush(),
+            Out::File {
+                path,
+                encrypting,
+                file,
+            } => {
+                // A successful empty decryption performs no writes, but must
+                // still publish its empty plaintext output.
+                if file.is_none() {
+                    *file = Some(create_output_file(path, *encrypting).map_err(|error| {
+                        io::Error::new(
+                            error.kind(),
+                            format!("failed to create output file: {error}"),
+                        )
+                    })?);
+                }
+                file.as_ref().expect("pending file initialized").flush()
+            }
+        }
+    }
+}
+
+/// Open the input and prepare output streams without creating an output file.
+/// File outputs are materialized on their first write (or successful flush),
+/// after credential acquisition and other preflight work has completed.
 fn open_io(
     input_file: Option<&str>,
     output_file: Option<&str>,
     encrypting: bool,
-) -> Result<(In, Out, Option<String>), Box<dyn std::error::Error>> {
+) -> Result<(In, Out), Box<dyn std::error::Error>> {
     if input_file.is_none() {
         if let Some(path) = output_file {
-            let f = create_output_file(path, encrypting)
-                .map_err(|e| format!("failed to create output file: {}", e))?;
-            return Ok((In::Stdin, Out::File(f), Some(path.to_string())));
+            preflight_output_absent(path)?;
+            return Ok((In::Stdin, Out::pending_file(path.to_string(), encrypting)));
         }
-        return Ok((In::Stdin, Out::Stdout, None));
+        return Ok((In::Stdin, Out::Stdout));
     }
     let input_file = input_file.unwrap();
     let src =
@@ -718,9 +778,18 @@ fn open_io(
         )
         .into());
     };
-    let dst = create_output_file(&out_path, encrypting)
-        .map_err(|e| format!("failed to create output file: {}", e))?;
-    Ok((In::File(src), Out::File(dst), Some(out_path)))
+    preflight_output_absent(&out_path)?;
+    Ok((In::File(src), Out::pending_file(out_path, encrypting)))
+}
+
+/// Fail before prompting when the destination is already occupied. The real
+/// write still uses atomic `create_new`, closing this check's TOCTOU window.
+fn preflight_output_absent(path: &str) -> Result<(), Box<dyn std::error::Error>> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Err(format!("failed to create output file: {path} already exists").into()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("failed to inspect output file {path}: {error}").into()),
+    }
 }
 
 /// Create the output file with `create_new` semantics (never clobber an
@@ -867,6 +936,9 @@ fn do_decrypt<R: Read, W: Write>(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut ks = acquire_decrypt_key(co)?;
     decrypt(&mut dst, src, &mut ks)?;
+    // Flush only after full authentication. For a deferred file output this
+    // also publishes the required empty file when plaintext had zero length.
+    dst.flush()?;
     Ok(())
 }
 
@@ -1992,6 +2064,12 @@ world-accessible; keep secret key material at mode 600.
 .IP \(bu 2
 Decrypted output files are created with mode 0600 (owner-only) on Unix;
 ciphertext outputs follow the process umask.
+.IP \(bu 2
+Ordinary file outputs are checked before passphrase entry but created lazily
+on the first output write, so cancelling credential acquisition leaves no
+placeholder file. Ordinary error returns delete only partial outputs created
+by that invocation. An external signal after output writing has begun can
+bypass normal cleanup and leave a partial file; remove it before retrying.
 .IP \(bu 2
 Passphrases read from a file descriptor are capped at 64 KiB; longer input
 is rejected.

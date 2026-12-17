@@ -370,6 +370,12 @@ world-accessible; keep secret key material at mode 600.
 Decrypted output files are created with mode 0600 (owner-only) on Unix;
 ciphertext outputs follow the process umask.
 .IP \(bu 2
+Ordinary file outputs are checked before passphrase entry but created lazily
+on the first output write, so cancelling credential acquisition leaves no
+placeholder file. Ordinary error returns delete only partial outputs created
+by that invocation. An external signal after output writing has begun can
+bypass normal cleanup and leave a partial file; remove it before retrying.
+.IP \(bu 2
 Passphrases read from a file descriptor are capped at 64 KiB; longer input
 is rejected.
 .IP \(bu 2
