@@ -1,8 +1,12 @@
 //! ML-DSA-87 signing-key generation, standard encodings, and identity.
 
+use crate::crypto::{HEADER_LEN, TAG_SIZE};
 use crate::errors::{Error, Result};
+use crate::header::{parse_header, Format};
 use crate::signature_format::{DetachedSignature, SignatureSuite, SIGNATURE_CONTEXT};
-use crate::{decrypt, encrypt, KeySource, Options};
+use crate::{decrypt, encrypt, KeySource, Options, KDF_ARGON2ID, SALT_LEN};
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine;
 use getrandom::{rand_core::TryRng, SysRng};
 use hybrid_array::{sizes::U64, Array};
 use ml_dsa::pkcs8::{DecodePrivateKey, DecodePublicKey, EncodePrivateKey, EncodePublicKey};
@@ -164,6 +168,72 @@ pub fn protect_private_key(
     })();
     wipe_private_scratch(&mut private_der);
     result
+}
+
+/// Validate the structural form of a protected seed-only signing key.
+///
+/// This authenticates nothing: the passphrase is still required to authenticate
+/// and decode the private key. It rejects malformed headers, non-Argon2 KDFs,
+/// invalid salts, noncanonical base64, truncated/trailing payloads, and streams
+/// whose length cannot contain exactly one encrypted 54-byte seed.
+pub fn validate_protected_private_key(data: &[u8]) -> Result<()> {
+    const STREAM_LEN: usize = HEADER_LEN + PKCS8_SEED_DER_LEN + TAG_SIZE;
+
+    let mut cursor = Cursor::new(data);
+    let header = parse_header(&mut cursor)?;
+    if header.kdf.algorithm != KDF_ARGON2ID {
+        return Err(Error::invalid_private_key(
+            "protected private key container must use argon2id",
+        ));
+    }
+    if !header.kdf.ephemeral_key.is_empty() || !header.kdf.kem_ciphertext.is_empty() {
+        return Err(Error::invalid_private_key(
+            "argon2id private key container contains unexpected KEM fields",
+        ));
+    }
+    let salt = B64
+        .decode(&header.kdf.salt)
+        .map_err(|error| Error::invalid_salt(error.to_string()))?;
+    if salt.len() != SALT_LEN || B64.encode(&salt) != header.kdf.salt {
+        return Err(Error::invalid_salt(format!(
+            "salt must be {SALT_LEN} bytes encoded as canonical base64"
+        )));
+    }
+
+    let payload = &data[cursor.position() as usize..];
+    let wire = match header.effective_format() {
+        Format::Binary => payload.to_vec(),
+        Format::Base64 => {
+            let compact: Vec<u8> = payload
+                .iter()
+                .filter(|byte| **byte != b'\r' && **byte != b'\n')
+                .copied()
+                .collect();
+            let decoded = B64.decode(&compact).map_err(|error| {
+                Error::invalid_private_key(format!(
+                    "protected private key payload is not valid base64: {error}"
+                ))
+            })?;
+            if B64.encode(&decoded).as_bytes() != &compact[..] {
+                return Err(Error::invalid_private_key(
+                    "protected private key payload is not canonical base64",
+                ));
+            }
+            decoded
+        }
+    };
+    if wire.len() != STREAM_LEN {
+        return Err(Error::invalid_private_key(format!(
+            "protected private key stream must be {STREAM_LEN} bytes, got {}",
+            wire.len()
+        )));
+    }
+    if wire.first() != Some(&(HEADER_LEN as u8)) {
+        return Err(Error::invalid_private_key(
+            "protected private key stream has an invalid header length",
+        ));
+    }
+    Ok(())
 }
 
 /// Decrypt and decode a protected private key; unauthenticated prefixes stay zeroizing.

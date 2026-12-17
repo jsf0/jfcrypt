@@ -7,7 +7,7 @@
 use crate::errors::{Error, Result};
 use crate::signing::{
     decode_public_key, encode_public_key, normalize_signing_fingerprint, signing_fingerprint,
-    signing_key_id, MlDsaVerifyingKey,
+    signing_key_id, validate_protected_private_key, MlDsaVerifyingKey,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use std::fs;
@@ -50,11 +50,18 @@ impl Keyring {
     fn connection(&self) -> Result<Connection> {
         secure_root(&self.root)?;
         let database_path = self.database_path();
+        let sentinel = self.root.join(MIGRATION_SENTINEL_NAME);
+        let migration_completed = match fs::symlink_metadata(&sentinel) {
+            Ok(_) => {
+                validate_migration_sentinel(&sentinel)?;
+                true
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error.into()),
+        };
         if let Err(error) = fs::symlink_metadata(&database_path) {
             if error.kind() == std::io::ErrorKind::NotFound {
-                let sentinel = self.root.join(MIGRATION_SENTINEL_NAME);
-                if fs::symlink_metadata(&sentinel).is_ok() {
-                    validate_migration_sentinel(&sentinel)?;
+                if migration_completed {
                     return Err(Error::invalid_keyring(
                         "SQLite keyring is missing; refusing automatic legacy re-migration",
                     ));
@@ -120,8 +127,23 @@ impl Keyring {
                 "unsupported SQLite keyring schema version: {schema_version}"
             )));
         }
-        migrate_legacy(&self.root, &mut connection)?;
-        ensure_migration_sentinel(&self.root)?;
+        if migration_completed {
+            let migrated = connection
+                .query_row(
+                    "SELECT value FROM metadata WHERE key = 'legacy-migrated'",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )
+                .map_err(database_error)?;
+            if migrated != "1" {
+                return Err(Error::invalid_keyring(
+                    "completed SQLite keyring has invalid migration state; refusing automatic legacy re-migration",
+                ));
+            }
+        } else {
+            migrate_legacy(&self.root, &mut connection)?;
+            ensure_migration_sentinel(&self.root)?;
+        }
         Ok(connection)
     }
 
@@ -156,6 +178,7 @@ impl Keyring {
                 "private key material must be a protected jfcrypt container",
             ));
         }
+        validate_protected_private_key(sealed_private)?;
         let public = decode_public_key(public_der)?;
         if encode_public_key(&public)? != public_der {
             return Err(Error::invalid_keyring(
@@ -515,6 +538,7 @@ fn migrate_legacy(root: &Path, connection: &mut Connection) -> Result<()> {
                 "private key material must be a protected jfcrypt container",
             ));
         }
+        validate_protected_private_key(&data)?;
         private_keys.push((fingerprint.clone(), data));
     }
     let mut trust = Vec::new();

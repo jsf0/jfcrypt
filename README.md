@@ -214,10 +214,14 @@ an operation actually needs it. Importing a key never grants trust, and there is
 no network key retrieval or trust-on-first-use.
 
 On first use, a legacy `public`/`private`/`trust`/`config` keyring is validated
-and imported in one SQLite transaction. Those legacy files are left unchanged;
-after the successful migration, `keyring.sqlite` is authoritative. A
-`migration-complete` sentinel prevents automatic legacy re-import if the SQLite
-file is later missing; restore the database deliberately instead. Normal key
+and imported in one SQLite transaction. Protected private containers receive
+structural header, KDF/salt, encoding, and exact seed-stream validation before
+commit; cryptographic authentication and private/public identity checks still
+occur when the key is used. Legacy files are left unchanged, and after successful
+migration `keyring.sqlite` is authoritative. Once `migration-complete` exists,
+automatic legacy re-import is prohibited. A missing database, an empty or
+migration-incomplete replacement, or missing/incomplete migration metadata fails
+closed; restore a valid completed SQLite backup deliberately instead. Normal key
 deletion commands operate on SQLite, not on the retained legacy recovery copies.
 
 ```bash

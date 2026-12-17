@@ -1,7 +1,15 @@
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine;
+use jfcrypt::crypto::HEADER_LEN;
 use jfcrypt::keyring::Keyring;
-use jfcrypt::signing::{decode_public_key, signing_fingerprint};
+use jfcrypt::signing::{
+    decode_public_key, encode_public_key, generate_signing_key, protect_private_key,
+    signing_fingerprint, verifying_key,
+};
+use jfcrypt::{parse_header, write_header, Format, Header, Options};
 use rusqlite::{Connection, OptionalExtension};
 use std::fs;
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -1223,4 +1231,336 @@ fn armored_private_reimport_stores_decoded_container_and_identity() {
         ],
     );
     assert!(output.status.success());
+}
+
+fn create_legacy_directories(root: &Path) {
+    for name in ["", "public", "private", "trust"] {
+        let path = if name.is_empty() {
+            root.to_path_buf()
+        } else {
+            root.join(name)
+        };
+        fs::create_dir(&path).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
+}
+
+fn write_legacy_public(root: &Path, fingerprint: &str, data: &[u8]) {
+    let path = root.join("public").join(fingerprint).with_extension("der");
+    fs::write(&path, data).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+}
+
+fn write_legacy_private(root: &Path, fingerprint: &str, data: &[u8]) {
+    let path = root.join("private").join(fingerprint).with_extension("jfc");
+    fs::write(&path, data).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+}
+
+fn write_legacy_trust(root: &Path, fingerprint: &str, data: &[u8]) {
+    let path = root.join("trust").join(fingerprint);
+    fs::write(&path, data).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+}
+
+fn setup_legacy_private(dir: &Path) -> (String, Vec<u8>) {
+    setup_signed(dir);
+    let passphrase = b"legacy private migration passphrase\n".to_vec();
+    let generated = run_input(
+        dir,
+        &[
+            "--signing-keygen",
+            "protected",
+            "-m=1M",
+            "-i=1",
+            "--pass-fd=0",
+        ],
+        &passphrase,
+    );
+    assert!(generated.status.success());
+    let public = fs::read(dir.join("protected.pub")).unwrap();
+    let sealed = fs::read(dir.join("protected.key")).unwrap();
+    let pin = signing_fingerprint(&decode_public_key(&public).unwrap()).unwrap();
+    let root = dir.join("ring");
+    create_legacy_directories(&root);
+    write_legacy_public(&root, &pin, &public);
+    write_legacy_private(&root, &pin, &sealed);
+    let config = root.join("config");
+    fs::write(&config, format!("default-key={pin}\n")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    (pin, passphrase)
+}
+
+fn default_sign(dir: &Path, output: &str, passphrase: &[u8]) -> std::process::Output {
+    run_input(
+        dir,
+        &[
+            "--detach-sign",
+            "data.bin.jfc",
+            &format!("--signature-output={output}"),
+            "--jfcrypt-home=ring",
+            "--pass-fd=0",
+        ],
+        passphrase,
+    )
+}
+
+fn default_key_state(dir: &Path) -> Option<String> {
+    keyring_db(dir)
+        .query_row(
+            "SELECT value FROM config WHERE key = 'default-key'",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .unwrap()
+}
+
+#[test]
+fn completed_migration_never_reimports_revoked_trust_from_replacement_databases() {
+    for replacement in ["empty", "valid-incomplete"] {
+        let (_tmp, dir) = temp();
+        let pin = setup_signed(&dir);
+        let root = dir.join("ring");
+        create_legacy_directories(&root);
+        write_legacy_public(&root, &pin, &fs::read(dir.join("signer.pub")).unwrap());
+        write_legacy_trust(&root, &pin, b"trusted\n");
+        assert!(verify_with_keyring(&dir).status.success());
+        assert!(kr(&dir, &["--untrust-key", &pin]).status.success());
+        assert!(!verify_with_keyring(&dir).status.success());
+
+        if replacement == "valid-incomplete" {
+            let donor = dir.join("donor");
+            create_legacy_directories(&donor);
+            write_legacy_public(&donor, &pin, &fs::read(dir.join("signer.pub")).unwrap());
+            write_legacy_trust(&donor, &pin, b"invalid-state\n");
+            let failed = run(&dir, &["--list-keys", "--jfcrypt-home=donor"]);
+            assert!(!failed.status.success());
+            let donor_db = Connection::open(donor.join("keyring.sqlite")).unwrap();
+            let migrated: String = donor_db
+                .query_row(
+                    "SELECT value FROM metadata WHERE key = 'legacy-migrated'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(migrated, "0");
+            fs::write(
+                root.join("keyring.sqlite"),
+                fs::read(donor.join("keyring.sqlite")).unwrap(),
+            )
+            .unwrap();
+        } else {
+            fs::write(root.join("keyring.sqlite"), b"").unwrap();
+        }
+
+        let output = verify_with_keyring(&dir);
+        assert!(
+            !output.status.success(),
+            "{replacement}: revoked trust was restored: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_ne!(trust_state(&dir, &pin), Some(1), "{replacement}");
+    }
+}
+
+#[test]
+fn completed_migration_never_revives_deleted_private_or_default_state() {
+    for attack in ["empty", "reset", "delete"] {
+        let (_tmp, dir) = temp();
+        let (pin, passphrase) = setup_legacy_private(&dir);
+        assert!(kr(&dir, &["--list-keys"]).status.success());
+        assert!(kr(&dir, &["--delete-secret-key", &pin]).status.success());
+        assert!(kr(&dir, &["--clear-default-key"]).status.success());
+        let missing_name = format!("missing-{attack}.sig");
+        assert!(!default_sign(&dir, &missing_name, &passphrase)
+            .status
+            .success());
+        assert!(!dir.join(missing_name).exists());
+
+        let database = dir.join("ring/keyring.sqlite");
+        match attack {
+            "empty" => fs::write(&database, b"").unwrap(),
+            "reset" => {
+                keyring_db(&dir)
+                    .execute(
+                        "UPDATE metadata SET value = '0' WHERE key = 'legacy-migrated'",
+                        (),
+                    )
+                    .unwrap();
+            }
+            "delete" => {
+                keyring_db(&dir)
+                    .execute("DELETE FROM metadata WHERE key = 'legacy-migrated'", ())
+                    .unwrap();
+            }
+            _ => unreachable!(),
+        }
+
+        let revived_name = format!("revived-{attack}.sig");
+        let revived = default_sign(&dir, &revived_name, &passphrase);
+        assert!(
+            !revived.status.success(),
+            "{attack}: deleted private/default state was restored: {}",
+            String::from_utf8_lossy(&revived.stderr)
+        );
+        assert!(!dir.join(revived_name).exists(), "{attack}");
+        assert!(private_blob(&dir, &pin).is_none(), "{attack}");
+        assert_eq!(default_key_state(&dir), None, "{attack}");
+    }
+}
+
+#[test]
+fn incomplete_migration_without_sentinel_can_be_repaired_and_retried() {
+    let (_tmp, dir) = temp();
+    let pin = setup_signed(&dir);
+    let root = dir.join("ring");
+    create_legacy_directories(&root);
+    write_legacy_public(&root, &pin, &fs::read(dir.join("signer.pub")).unwrap());
+    write_legacy_trust(&root, &pin, b"invalid-state\n");
+    assert!(!kr(&dir, &["--list-keys"]).status.success());
+    assert!(!root.join("migration-complete").exists());
+
+    write_legacy_trust(&root, &pin, b"trusted\n");
+    let listing = kr(&dir, &["--list-keys"]);
+    assert!(
+        listing.status.success(),
+        "repair and retry failed: {}",
+        String::from_utf8_lossy(&listing.stderr)
+    );
+    assert!(root.join("migration-complete").is_file());
+    assert!(verify_with_keyring(&dir).status.success());
+}
+
+fn migration_state(dir: &Path) -> Option<String> {
+    keyring_db(dir)
+        .query_row(
+            "SELECT value FROM metadata WHERE key = 'legacy-migrated'",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .unwrap()
+}
+
+fn rewrite_sealed_header(data: &[u8], mutate: impl Fn(&mut Header)) -> Vec<u8> {
+    let mut cursor = Cursor::new(data);
+    let mut header = parse_header(&mut cursor).unwrap();
+    let payload_offset = cursor.position() as usize;
+    mutate(&mut header);
+    let mut rewritten = Vec::new();
+    write_header(&mut rewritten, &header).unwrap();
+    rewritten.extend_from_slice(&data[payload_offset..]);
+    rewritten
+}
+
+fn rewrite_stream_header_length(data: &[u8]) -> Vec<u8> {
+    let header_end = data.iter().position(|byte| *byte == b'\n').unwrap() + 1;
+    let compact: Vec<u8> = data[header_end..]
+        .iter()
+        .filter(|byte| **byte != b'\r' && **byte != b'\n')
+        .copied()
+        .collect();
+    let mut decoded = B64.decode(&compact).unwrap();
+    decoded[0] = HEADER_LEN as u8 - 1;
+    let mut rewritten = data[..header_end].to_vec();
+    rewritten.extend_from_slice(B64.encode(decoded).as_bytes());
+    rewritten.push(b'\n');
+    rewritten
+}
+
+#[test]
+fn malformed_private_containers_abort_migration_without_completion() {
+    let mut failures = Vec::new();
+    for attack in [
+        "truncated-json",
+        "header-only",
+        "truncated-payload",
+        "trailing-garbage",
+        "invalid-salt",
+        "wrong-kdf",
+        "bad-stream-header",
+    ] {
+        let (_tmp, dir) = temp();
+        let (pin, _) = setup_legacy_private(&dir);
+        let valid = fs::read(dir.join("protected.key")).unwrap();
+        let malformed = match attack {
+            "truncated-json" => b"{\"truncated\":".to_vec(),
+            "header-only" => {
+                let end = valid.iter().position(|byte| *byte == b'\n').unwrap() + 1;
+                valid[..end].to_vec()
+            }
+            "truncated-payload" => valid[..valid.len() - 2].to_vec(),
+            "trailing-garbage" => [valid, b"!".to_vec()].concat(),
+            "invalid-salt" => rewrite_sealed_header(&valid, |header| {
+                header.kdf.salt = "not-base64!".to_string();
+            }),
+            "wrong-kdf" => rewrite_sealed_header(&valid, |header| {
+                header.kdf.algorithm = "none".to_string();
+            }),
+            "bad-stream-header" => rewrite_stream_header_length(&valid),
+            _ => unreachable!(),
+        };
+        write_legacy_private(&dir.join("ring"), &pin, &malformed);
+        let listing = kr(&dir, &["--list-keys"]);
+        let migrated = migration_state(&dir);
+        let private_present = private_blob(&dir, &pin).is_some();
+        let default_present = default_key_state(&dir).is_some();
+        let sentinel_present = dir.join("ring/migration-complete").exists();
+        if listing.status.success()
+            || migrated != Some("0".to_string())
+            || private_present
+            || default_present
+            || sentinel_present
+        {
+            failures.push(format!(
+                "{attack}(rc={}, migrated={migrated:?}, private={private_present}, default={default_present}, sentinel={sentinel_present})",
+                listing.status.code().unwrap_or(-1)
+            ));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "malformed migrations accepted: {failures:?}"
+    );
+}
+
+#[test]
+fn import_keypair_accepts_valid_binary_protected_container() {
+    let (_tmp, dir) = temp();
+    let signing_key = generate_signing_key().unwrap();
+    let public = verifying_key(&signing_key);
+    let public_der = encode_public_key(&public).unwrap();
+    let options = Options {
+        format: Format::Binary,
+        argon2_memory: 1024,
+        argon2_time: 1,
+        argon2_threads: 1,
+    };
+    let sealed =
+        protect_private_key(&signing_key, b"binary protected container", Some(&options)).unwrap();
+    let ring = Keyring::new(&dir.join("ring"));
+    let pin = ring.import_keypair(&public_der, &sealed).unwrap();
+    assert_eq!(pin, signing_fingerprint(&public).unwrap());
+    assert_eq!(ring.read_private(&pin).unwrap(), sealed);
 }

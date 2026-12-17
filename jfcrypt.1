@@ -328,12 +328,17 @@ when an operation needs that private key.
 .I ~/.config/jfcrypt/public, private, trust, config
 Legacy file-keyring sources. Their contents are imported into SQLite in one
 transaction on first use and left unchanged; SQLite is authoritative afterward.
-The migration-complete sentinel prevents automatic legacy re-import if the
-SQLite file is later missing. Normal key deletion does not erase legacy copies.
+Protected private containers are structurally validated before migration
+commits. Once migration-complete exists, automatic legacy re-import is
+prohibited. An empty or migration-incomplete replacement fails closed;
+restore a valid completed SQLite backup deliberately. Normal key deletion does
+not erase legacy copies.
 .TP
 .I ~/.config/jfcrypt/migration-complete
-Sentinel written after successful migration. Its presence makes a missing SQLite
-database a hard error rather than an automatic stale-state restoration.
+Sentinel written after successful migration. Its presence requires a valid
+SQLite database with legacy-migrated = 1. A missing database or
+missing/incomplete migration metadata is a hard error rather than an automatic
+stale-state restoration.
 .SH SECURITY NOTES
 .IP \(bu 2
 Passphrase-based encryption uses Argon2id. Defaults are time=3,

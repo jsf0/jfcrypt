@@ -279,14 +279,19 @@ jfcrypt --clear-default-key
 ```
 
 The first open validates and imports a legacy `public`/`private`/`trust`/`config`
-file keyring in one transaction. Legacy bytes are left unchanged as a recovery
-source. Successful migration sets `legacy-migrated = 1`, after which SQLite is
-authoritative and later changes to legacy files are ignored. A
-`migration-complete` sentinel prevents automatic legacy re-import if the SQLite
-file is later deleted; restore it deliberately rather than reviving stale trust.
-Normal key deletion commands do not erase the retained legacy recovery copies.
-Invalid records, orphans, unsafe permissions, or conflicting key material abort
-migration before commit. Unknown future schema versions fail closed.
+file keyring in one transaction. Protected private containers receive structural
+header, KDF/salt, encoding, and exact seed-stream validation before commit. This
+does not authenticate the container: decryption and private/public identity
+checks still occur when the key is used. Legacy bytes are left unchanged as a
+recovery source. Successful migration sets `legacy-migrated = 1`, after which
+SQLite is authoritative and later changes to legacy files are ignored. Once
+`migration-complete` exists, automatic legacy re-import is prohibited. A missing
+database, an empty or migration-incomplete replacement, or missing/incomplete
+migration metadata fails closed; restore a valid completed SQLite backup
+deliberately rather than reviving stale trust. Normal key deletion commands do
+not erase the retained legacy recovery copies. Invalid records, malformed
+protected containers, orphans, unsafe permissions, or conflicting key material
+abort migration before commit. Unknown future schema versions fail closed.
 
 This storage change does not alter signature packets, signature contexts, key
 fingerprints, public/private export formats, or the explicit-trust and bound
