@@ -255,3 +255,39 @@ The follow-up also added four armored-key integration tests, three downgrade
 regressions, and 9,950 exhaustive detached/message/attached single-byte mutation
 cases. Detailed reproductions, scope, advisory triage, and final verification
 evidence are recorded in `SECURITY_AUDIT.md`.
+
+## SQLite keyring storage
+
+The local signing keyring now uses `keyring.sqlite` in the selected keyring root.
+The schema stores:
+
+- canonical public SPKI DER and full-SPKI SHA-512 identity;
+- independently protected private-key containers as sealed blobs;
+- explicit trusted/untrusted state;
+- default-key configuration and schema/migration metadata.
+
+Private plaintext is not written to the database or its journals. Public
+listing, public verification, public export, trust updates, default-key updates,
+and sealed private export do not require a private-key passphrase. Only the
+selected private key is decrypted for an operation that needs private material.
+Setting a default validates that the sealed private blob exists without
+decrypting it:
+
+```bash
+jfcrypt --default-key FULL_128_HEX_SPKI_SHA512
+jfcrypt --clear-default-key
+```
+
+The first open validates and imports a legacy `public`/`private`/`trust`/`config`
+file keyring in one transaction. Legacy bytes are left unchanged as a recovery
+source. Successful migration sets `legacy-migrated = 1`, after which SQLite is
+authoritative and later changes to legacy files are ignored. A
+`migration-complete` sentinel prevents automatic legacy re-import if the SQLite
+file is later deleted; restore it deliberately rather than reviving stale trust.
+Normal key deletion commands do not erase the retained legacy recovery copies.
+Invalid records, orphans, unsafe permissions, or conflicting key material abort
+migration before commit. Unknown future schema versions fail closed.
+
+This storage change does not alter signature packets, signature contexts, key
+fingerprints, public/private export formats, or the explicit-trust and bound
+restore protocols.

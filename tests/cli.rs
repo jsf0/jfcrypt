@@ -19,6 +19,7 @@ fn jfcrypt(dir: &Path, args: &[&str]) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_jfcrypt"));
     c.current_dir(dir)
         .args(args)
+        .env("HOME", dir)
         .env_remove("JFCRYPT_PASSPHRASE")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

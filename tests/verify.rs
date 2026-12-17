@@ -18,6 +18,7 @@ fn jfcrypt(dir: &Path, args: &[&str]) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_jfcrypt"));
     c.current_dir(dir)
         .args(args)
+        .env("HOME", dir)
         .env_remove("JFCRYPT_PASSPHRASE")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -89,6 +90,7 @@ fn verdicts(dir: &Path, file: &str, key: &str) -> (bool, bool) {
     serial
         .current_dir(dir)
         .args(["-d", &format!("-k={}", key)])
+        .env("HOME", dir)
         .env_remove("JFCRYPT_PASSPHRASE")
         .stdin(std::fs::File::open(dir.join(file)).unwrap())
         .stdout(Stdio::null())
@@ -250,6 +252,7 @@ fn verify_stdin_uses_serial_path() {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_jfcrypt"));
     cmd.current_dir(&dir)
         .args(["--verify", "-k=k.key"])
+        .env("HOME", &dir)
         .env_remove("JFCRYPT_PASSPHRASE")
         .stdin(std::fs::File::open(dir.join("p.txt.jfc")).unwrap())
         .stdout(Stdio::null())
@@ -268,6 +271,7 @@ fn verify_stdin_uses_serial_path() {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_jfcrypt"));
     cmd.current_dir(&dir)
         .args(["--verify", "-k=k.key"])
+        .env("HOME", &dir)
         .env_remove("JFCRYPT_PASSPHRASE")
         .stdin(std::fs::File::open(dir.join("bad.jfc")).unwrap())
         .stdout(Stdio::null())

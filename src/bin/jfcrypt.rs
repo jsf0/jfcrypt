@@ -634,6 +634,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         | "--fingerprint"
         | "--trust-key"
         | "--untrust-key"
+        | "--default-key"
+        | "--clear-default-key"
         | "--delete-key"
         | "--delete-secret-key" => {
             keyring_cli::run_command(&command, &co, &opts)?;
@@ -1309,6 +1311,8 @@ COMMANDS:
     --import FILE         Import binary/armored signing keys (untrusted)
     --trust-key FP      Explicitly trust a full 128-hex fingerprint
     --untrust-key FP    Revoke local signing trust
+    --default-key FP    Set the default private signing key
+    --clear-default-key Clear the default signing-key selection
     --list-keys         List signing keys and trust
     --list-secret-keys  List fingerprints with private material
     --export FP         Export a public signing key
@@ -1448,7 +1452,7 @@ _jfcrypt() {
     local cur prev words cword
     _init_completion || return
 
-    local commands="--encrypt -e --decrypt -d --verify -V --verify-aead --verify-signature --detach-sign --sign --info --keygen --signing-keygen --generate-key --import --export --export-secret-key --list-keys --list-secret-keys --fingerprint --trust-key --untrust-key --delete-key --delete-secret-key --help -h --version -v"
+    local commands="--encrypt -e --decrypt -d --verify -V --verify-aead --verify-signature --detach-sign --sign --info --keygen --signing-keygen --generate-key --import --export --export-secret-key --list-keys --list-secret-keys --fingerprint --trust-key --untrust-key --default-key --clear-default-key --delete-key --delete-secret-key --help -h --version -v"
     local opts="--base64 -b --armor -a --signature-armor --memory= -m= --iterations= -i= --keyfile= -k= --pubkey= --pubkey-fingerprint= --privkey= --signing-key= --local-user= -u= --verify-key= --verify-key-fingerprint= --signature-output= --signed-output= --require-signature --signature= --jfcrypt-home= --output= -o= --no-passphrase --passphrase-fd= --pass-fd= --completions --man"
 
     case "$prev" in
@@ -1508,6 +1512,8 @@ _jfcrypt() {
         '--import[Import a signing key as untrusted]'
         '--trust-key[Trust a full signing fingerprint]'
         '--untrust-key[Revoke signing trust]'
+        '--default-key[Set the default private signing key]'
+        '--clear-default-key[Clear the default signing-key selection]'
         '--list-keys[List signing keys]'
         '--list-secret-keys[List private signing fingerprints]'
         '--export[Export public signing key]'
@@ -1570,6 +1576,8 @@ complete -c jfcrypt -n '__fish_use_subcommand' -l generate-key -d 'Generate keyr
 complete -c jfcrypt -n '__fish_use_subcommand' -l import -d 'Import signing key as untrusted' -r
 complete -c jfcrypt -n '__fish_use_subcommand' -l trust-key -d 'Trust signing fingerprint'
 complete -c jfcrypt -n '__fish_use_subcommand' -l untrust-key -d 'Revoke signing trust'
+complete -c jfcrypt -n '__fish_use_subcommand' -l default-key -d 'Set default private signing key'
+complete -c jfcrypt -n '__fish_use_subcommand' -l clear-default-key -d 'Clear default signing-key selection'
 complete -c jfcrypt -n '__fish_use_subcommand' -l list-keys -d 'List signing keys'
 complete -c jfcrypt -n '__fish_use_subcommand' -l list-secret-keys -d 'List private signing fingerprints'
 complete -c jfcrypt -n '__fish_use_subcommand' -l export -d 'Export public signing key'
@@ -1676,6 +1684,14 @@ Explicitly trust a full 128-hex SPKI SHA-512 fingerprint.
 .TP
 .B \-\-untrust-key FP
 Revoke local trust. Verification fails closed.
+.TP
+.B \-\-default-key FP
+Set the default private signing key. Requires the corresponding
+protected private blob but does not decrypt it. Use \-\-local-user for a
+one-operation override.
+.TP
+.B \-\-clear-default-key
+Clear the configured default signing-key selection.
 .TP
 .B \-\-list-keys, \-\-list-secret-keys, \-\-fingerprint
 List public/trust or private-key fingerprints without exposing private material.
@@ -1904,8 +1920,9 @@ to avoid environment exposure.
 .TP
 .B JFCRYPT_HOME
 Signing-keyring root when --jfcrypt-home is absent. Defaults to
-~/.config/jfcrypt. The root and its public, private, and trust subdirectories
-must be owner-only and free of symlink traversal.
+~/.config/jfcrypt. The root must be owner-only and free of symlink traversal.
+keyring.sqlite must be a regular non-symlink owner-only file. Legacy public,
+private, and trust subdirectories are validated during one-time migration only.
 .SH FILES
 .TP
 .I *.jfc
@@ -1924,9 +1941,22 @@ Detached binary and armored ML-DSA signature packets.
 .I *.signed, *.signed.asc
 Attached binary and armored signed-ciphertext envelopes.
 .TP
-.I ~/.config/jfcrypt
-Default local signing keyring. Public SPKI, protected private, and explicit
-trust records are separate; trust updates never rewrite private material.
+.I ~/.config/jfcrypt/keyring.sqlite
+Default local signing keyring. Stores canonical public SPKI,
+independently sealed private-key containers, explicit trust, and default-key
+metadata. Public listing
+and verification need no private-key passphrase; a private key is decrypted only
+when an operation needs that private key.
+.TP
+.I ~/.config/jfcrypt/public, private, trust, config
+Legacy file-keyring sources. Their contents are imported into SQLite in one
+transaction on first use and left unchanged; SQLite is authoritative afterward.
+The migration-complete sentinel prevents automatic legacy re-import if the
+SQLite file is later missing. Normal key deletion does not erase legacy copies.
+.TP
+.I ~/.config/jfcrypt/migration-complete
+Sentinel written after successful migration. Its presence makes a missing SQLite
+database a hard error rather than an automatic stale-state restoration.
 .SH SECURITY NOTES
 .IP \(bu 2
 Passphrase-based encryption uses Argon2id. Defaults are time=3,

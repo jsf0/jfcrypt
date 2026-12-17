@@ -206,9 +206,19 @@ envelope. Signing is production-randomized through `getrandom::SysRng`.
 ### Keyring and explicit trust
 
 The keyring root is `--jfcrypt-home`, then `JFCRYPT_HOME`, then
-`~/.config/jfcrypt`. Public, private, and trust records are separate files.
-Importing a key never grants trust, and there is no network key retrieval or
-trust-on-first-use.
+`~/.config/jfcrypt`. Its `keyring.sqlite` database stores canonical public SPKI,
+independently protected private-key containers, trust records, and default-key
+metadata. Public listing, verification, public export, and sealed private export
+need no private-key passphrase. Only the selected private key is decrypted when
+an operation actually needs it. Importing a key never grants trust, and there is
+no network key retrieval or trust-on-first-use.
+
+On first use, a legacy `public`/`private`/`trust`/`config` keyring is validated
+and imported in one SQLite transaction. Those legacy files are left unchanged;
+after the successful migration, `keyring.sqlite` is authoritative. A
+`migration-complete` sentinel prevents automatic legacy re-import if the SQLite
+file is later missing; restore the database deliberately instead. Normal key
+deletion commands operate on SQLite, not on the retained legacy recovery copies.
 
 ```bash
 jfcrypt --import signer.pub
@@ -220,9 +230,18 @@ jfcrypt --verify backup.tar.jfc.sig backup.tar.jfc
 jfcrypt --untrust-key FULL_128_HEX_SPKI_SHA512
 ```
 
-`--local-user=FULL_FINGERPRINT` selects a keyring private key for signing;
-`--signing-key=PATH` remains the standalone/offline alternative. Public export,
-listings, and trust updates never expose or rewrite private key material.
+For a keyring private key, set or clear the default selection explicitly:
+
+```bash
+jfcrypt --default-key FULL_FINGERPRINT
+jfcrypt --clear-default-key
+```
+
+Setting a default requires the corresponding protected private blob but does not
+decrypt it. `--local-user=FULL_FINGERPRINT` selects a keyring private key for one
+operation; `--signing-key=PATH` remains the standalone/offline alternative.
+Public export, listings, trust updates, and default-key updates never expose or
+rewrite private key material.
 
 ### Bound restore
 

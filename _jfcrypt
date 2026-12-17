@@ -21,6 +21,8 @@ _jfcrypt() {
         '--import[Import a signing key as untrusted]'
         '--trust-key[Trust a full signing fingerprint]'
         '--untrust-key[Revoke signing trust]'
+        '--default-key[Set the default private signing key]'
+        '--clear-default-key[Clear the default signing-key selection]'
         '--list-keys[List signing keys]'
         '--list-secret-keys[List private signing fingerprints]'
         '--export[Export public signing key]'

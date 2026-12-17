@@ -21,6 +21,7 @@ fn command(dir: &Path, args: &[&str]) -> Command {
     command
         .current_dir(dir)
         .args(args)
+        .env("HOME", dir)
         .env_remove("JFCRYPT_PASSPHRASE")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

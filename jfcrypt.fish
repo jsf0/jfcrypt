@@ -11,6 +11,8 @@ complete -c jfcrypt -n '__fish_use_subcommand' -l generate-key -d 'Generate keyr
 complete -c jfcrypt -n '__fish_use_subcommand' -l import -d 'Import signing key as untrusted' -r
 complete -c jfcrypt -n '__fish_use_subcommand' -l trust-key -d 'Trust signing fingerprint'
 complete -c jfcrypt -n '__fish_use_subcommand' -l untrust-key -d 'Revoke signing trust'
+complete -c jfcrypt -n '__fish_use_subcommand' -l default-key -d 'Set default private signing key'
+complete -c jfcrypt -n '__fish_use_subcommand' -l clear-default-key -d 'Clear default signing-key selection'
 complete -c jfcrypt -n '__fish_use_subcommand' -l list-keys -d 'List signing keys'
 complete -c jfcrypt -n '__fish_use_subcommand' -l list-secret-keys -d 'List private signing fingerprints'
 complete -c jfcrypt -n '__fish_use_subcommand' -l export -d 'Export public signing key'

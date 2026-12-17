@@ -133,7 +133,9 @@ printf 'signature private armor probe passphrase\n' | "$JFC" --detach-sign data.
     --verify-key-fingerprint="$PRIVATE_FP" >/dev/null 2>private-standalone-verify.log
 printf 'signature private armor probe passphrase\n' | "$JFC" --import private-signing.asc \
     --jfcrypt-home=private-reimport --pass-fd=0 >/dev/null 2>private-reimport.log
-cmp private-source.jfc "private-reimport/private/${PRIVATE_FP}.jfc"
+"$JFC" --export-secret-key "$PRIVATE_FP" --jfcrypt-home=private-reimport \
+    --output=private-reimport.jfc >/dev/null 2>private-reimport-export.log
+cmp private-source.jfc private-reimport.jfc
 printf 'signature private armor probe passphrase\n' | "$JFC" --detach-sign data.jfc \
     --local-user="$PRIVATE_FP" --jfcrypt-home=private-reimport \
     --signature-output=private-reimport.sig --pass-fd=0 \
@@ -141,6 +143,21 @@ printf 'signature private armor probe passphrase\n' | "$JFC" --detach-sign data.
 "$JFC" --verify private-reimport.sig data.jfc --verify-key=private-public.asc \
     --verify-key-fingerprint="$PRIVATE_FP" >/dev/null 2>private-reimport-verify.log
 pass 'armored private export, standalone signing, and canonical reimport'
+
+test -f private-ring/keyring.sqlite
+test ! -e private-ring/private
+"$JFC" --default-key "$PRIVATE_FP" --jfcrypt-home=private-ring \
+    >/dev/null 2>default-key-set.log
+printf 'signature private armor probe passphrase\n' | "$JFC" --detach-sign data.jfc \
+    --jfcrypt-home=private-ring --signature-output=default-key.sig --pass-fd=0 \
+    >/dev/null 2>default-key-sign.log
+"$JFC" --verify default-key.sig data.jfc --verify-key=private-public.asc \
+    --verify-key-fingerprint="$PRIVATE_FP" >/dev/null 2>default-key-verify.log
+"$JFC" --clear-default-key --jfcrypt-home=private-ring \
+    >/dev/null 2>default-key-clear.log
+expect_fail "$JFC" --detach-sign data.jfc --jfcrypt-home=private-ring \
+    --signature-output=missing-default.sig
+pass 'SQLite sealed storage and explicit default-key set/sign/clear workflow'
 
 expect_fail "$JFC" --verify legacy.jfc -k=k.key --require-signature \
     --signature=definitely-missing.sig

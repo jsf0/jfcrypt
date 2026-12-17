@@ -9,7 +9,7 @@ use jfcrypt::signing::{
 use jfcrypt::{Format, Options};
 use std::io::Write;
 use std::path::PathBuf;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use super::{get_passphrase_with_confirm, signing_cli, write_file_mode, CliOpts};
 
@@ -179,6 +179,20 @@ pub(crate) fn run_command(
                 export_data(co.output_file.as_deref(), &data, 0o600)
             }
         }
+        "--default-key" => {
+            if co.positional.len() != 1 {
+                return Err("--default-key requires one full fingerprint".into());
+            }
+            keyring(co)?.set_default(&co.positional[0])?;
+            Ok(())
+        }
+        "--clear-default-key" => {
+            if !co.positional.is_empty() {
+                return Err("--clear-default-key takes no positional arguments".into());
+            }
+            keyring(co)?.clear_default()?;
+            Ok(())
+        }
         "--delete-key" | "--delete-secret-key" => {
             if co.positional.len() != 1 {
                 return Err(format!("{command} requires one full fingerprint").into());
@@ -201,9 +215,10 @@ fn load_private(
     passphrase_fd: Option<i32>,
 ) -> Result<MlDsaSigningKey, Box<dyn std::error::Error>> {
     let (fingerprint, expected_public) = ring.read_public(fingerprint)?;
-    let private_path = ring.private_path(&fingerprint)?;
-    let signing_key =
-        signing_cli::load_signing_private_key(&private_path.to_string_lossy(), passphrase_fd)?;
+    let signing_key = signing_cli::load_signing_private_bytes(
+        Zeroizing::new(ring.read_private(&fingerprint)?),
+        passphrase_fd,
+    )?;
     let actual_public = verifying_key(&signing_key);
     if signing_fingerprint(&actual_public)? != fingerprint
         || encode_public_key(&actual_public)? != encode_public_key(&expected_public)?

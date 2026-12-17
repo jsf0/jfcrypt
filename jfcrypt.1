@@ -62,6 +62,14 @@ Explicitly trust a full 128-hex SPKI SHA-512 fingerprint.
 .B \-\-untrust-key FP
 Revoke local trust. Verification fails closed.
 .TP
+.B \-\-default-key FP
+Set the default private signing key. Requires the corresponding
+protected private blob but does not decrypt it. Use \-\-local-user for a
+one-operation override.
+.TP
+.B \-\-clear-default-key
+Clear the configured default signing-key selection.
+.TP
 .B \-\-list-keys, \-\-list-secret-keys, \-\-fingerprint
 List public/trust or private-key fingerprints without exposing private material.
 .TP
@@ -289,8 +297,9 @@ to avoid environment exposure.
 .TP
 .B JFCRYPT_HOME
 Signing-keyring root when --jfcrypt-home is absent. Defaults to
-~/.config/jfcrypt. The root and its public, private, and trust subdirectories
-must be owner-only and free of symlink traversal.
+~/.config/jfcrypt. The root must be owner-only and free of symlink traversal.
+keyring.sqlite must be a regular non-symlink owner-only file. Legacy public,
+private, and trust subdirectories are validated during one-time migration only.
 .SH FILES
 .TP
 .I *.jfc
@@ -309,9 +318,22 @@ Detached binary and armored ML-DSA signature packets.
 .I *.signed, *.signed.asc
 Attached binary and armored signed-ciphertext envelopes.
 .TP
-.I ~/.config/jfcrypt
-Default local signing keyring. Public SPKI, protected private, and explicit
-trust records are separate; trust updates never rewrite private material.
+.I ~/.config/jfcrypt/keyring.sqlite
+Default local signing keyring. Stores canonical public SPKI,
+independently sealed private-key containers, explicit trust, and default-key
+metadata. Public listing
+and verification need no private-key passphrase; a private key is decrypted only
+when an operation needs that private key.
+.TP
+.I ~/.config/jfcrypt/public, private, trust, config
+Legacy file-keyring sources. Their contents are imported into SQLite in one
+transaction on first use and left unchanged; SQLite is authoritative afterward.
+The migration-complete sentinel prevents automatic legacy re-import if the
+SQLite file is later missing. Normal key deletion does not erase legacy copies.
+.TP
+.I ~/.config/jfcrypt/migration-complete
+Sentinel written after successful migration. Its presence makes a missing SQLite
+database a hard error rather than an automatic stale-state restoration.
 .SH SECURITY NOTES
 .IP \(bu 2
 Passphrase-based encryption uses Argon2id. Defaults are time=3,

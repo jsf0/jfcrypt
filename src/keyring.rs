@@ -1,10 +1,15 @@
 //! Local ML-DSA public/private key storage with an explicit trust allowlist.
+//!
+//! SQLite stores public keys, trust/default metadata, and independently sealed
+//! private-key containers. Private plaintext is never written to SQLite or its
+//! journals. Public metadata operations do not require a private-key passphrase.
 
 use crate::errors::{Error, Result};
 use crate::signing::{
     decode_public_key, encode_public_key, normalize_signing_fingerprint, signing_fingerprint,
     signing_key_id, MlDsaVerifyingKey,
 };
+use rusqlite::{Connection, OptionalExtension, Transaction};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -13,7 +18,11 @@ const PUBLIC_CAP: usize = 8192;
 const PRIVATE_CAP: usize = 1024 * 1024;
 const TRUST_CAP: usize = 32;
 const CONFIG_CAP: usize = 4096;
-static TEMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
+const DATABASE_CAP: u64 = 64 * 1024 * 1024;
+const DATABASE_NAME: &str = "keyring.sqlite";
+const MIGRATION_SENTINEL_NAME: &str = "migration-complete";
+const MIGRATION_SENTINEL_CONTENT: &[u8] = b"jfcrypt-sqlite-keyring-v1\n";
+static SENTINEL_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyEntry {
@@ -34,52 +43,94 @@ impl Keyring {
         }
     }
 
-    fn public_dir(&self) -> PathBuf {
-        self.root.join("public")
+    fn database_path(&self) -> PathBuf {
+        self.root.join(DATABASE_NAME)
     }
 
-    fn private_dir(&self) -> PathBuf {
-        self.root.join("private")
-    }
-
-    fn trust_dir(&self) -> PathBuf {
-        self.root.join("trust")
+    fn connection(&self) -> Result<Connection> {
+        secure_root(&self.root)?;
+        let database_path = self.database_path();
+        if let Err(error) = fs::symlink_metadata(&database_path) {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                let sentinel = self.root.join(MIGRATION_SENTINEL_NAME);
+                if fs::symlink_metadata(&sentinel).is_ok() {
+                    validate_migration_sentinel(&sentinel)?;
+                    return Err(Error::invalid_keyring(
+                        "SQLite keyring is missing; refusing automatic legacy re-migration",
+                    ));
+                }
+            } else {
+                return Err(error.into());
+            }
+        }
+        ensure_database_file(&database_path)?;
+        let mut connection = Connection::open(database_path).map_err(database_error)?;
+        connection
+            .execute_batch(
+                "PRAGMA foreign_keys=ON;
+                 PRAGMA temp_store=MEMORY;
+                 PRAGMA synchronous=FULL;
+                 PRAGMA busy_timeout=5000;",
+            )
+            .map_err(database_error)?;
+        connection
+            .query_row("PRAGMA journal_mode=DELETE", [], |row| {
+                row.get::<_, String>(0)
+            })
+            .map_err(database_error)?;
+        connection
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS metadata (
+                     key TEXT PRIMARY KEY,
+                     value TEXT NOT NULL
+                 );
+                 INSERT OR IGNORE INTO metadata VALUES ('schema-version', '1');
+                 INSERT OR IGNORE INTO metadata VALUES ('legacy-migrated', '0');
+                 CREATE TABLE IF NOT EXISTS keys (
+                     fingerprint TEXT PRIMARY KEY CHECK(length(fingerprint) = 128),
+                     public_der BLOB NOT NULL CHECK(length(public_der) = 2614),
+                     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                 );
+                 CREATE TABLE IF NOT EXISTS private_keys (
+                     fingerprint TEXT PRIMARY KEY
+                         REFERENCES keys(fingerprint) ON DELETE RESTRICT,
+                     sealed_private BLOB NOT NULL
+                         CHECK(length(sealed_private) BETWEEN 1 AND 1048576)
+                 );
+                 CREATE TABLE IF NOT EXISTS trust (
+                     fingerprint TEXT PRIMARY KEY
+                         REFERENCES keys(fingerprint) ON DELETE CASCADE,
+                     trusted INTEGER NOT NULL CHECK(trusted IN (0, 1))
+                 );
+                 CREATE TABLE IF NOT EXISTS config (
+                     key TEXT PRIMARY KEY,
+                     value TEXT NOT NULL
+                 );",
+            )
+            .map_err(database_error)?;
+        let schema_version = connection
+            .query_row(
+                "SELECT value FROM metadata WHERE key = 'schema-version'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .map_err(database_error)?;
+        if schema_version != "1" {
+            return Err(Error::invalid_keyring(format!(
+                "unsupported SQLite keyring schema version: {schema_version}"
+            )));
+        }
+        migrate_legacy(&self.root, &mut connection)?;
+        ensure_migration_sentinel(&self.root)?;
+        Ok(connection)
     }
 
     pub fn ensure(&self) -> Result<()> {
-        secure_root(&self.root)?;
-        for directory in [self.public_dir(), self.private_dir(), self.trust_dir()] {
-            secure_directory(&directory, true)?;
-        }
+        drop(self.connection()?);
         Ok(())
     }
 
-    fn fingerprint_path(
-        &self,
-        directory: PathBuf,
-        fingerprint: &str,
-        suffix: &str,
-    ) -> Result<PathBuf> {
-        let fingerprint = normalize_signing_fingerprint(fingerprint)?;
-        Ok(directory.join(format!("{fingerprint}{suffix}")))
-    }
-
-    pub fn public_path(&self, fingerprint: &str) -> Result<PathBuf> {
-        self.ensure()?;
-        self.fingerprint_path(self.public_dir(), fingerprint, ".der")
-    }
-
-    pub fn private_path(&self, fingerprint: &str) -> Result<PathBuf> {
-        self.ensure()?;
-        self.fingerprint_path(self.private_dir(), fingerprint, ".jfc")
-    }
-
-    fn trust_path(&self, fingerprint: &str) -> Result<PathBuf> {
-        self.fingerprint_path(self.trust_dir(), fingerprint, "")
-    }
-
     pub fn import_public_der(&self, data: &[u8]) -> Result<String> {
-        self.ensure()?;
         let public = decode_public_key(data)?;
         if encode_public_key(&public)? != data {
             return Err(Error::invalid_keyring(
@@ -87,26 +138,51 @@ impl Keyring {
             ));
         }
         let fingerprint = signing_fingerprint(&public)?;
-        let path = self.public_path(&fingerprint)?;
-        atomic_create(&path, data, 0o644)?;
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction().map_err(database_error)?;
+        insert_public(&transaction, &fingerprint, data)?;
+        transaction.commit().map_err(database_error)?;
         Ok(fingerprint)
     }
 
     pub fn import_keypair(&self, public_der: &[u8], sealed_private: &[u8]) -> Result<String> {
-        if sealed_private.len() > PRIVATE_CAP {
-            return Err(Error::invalid_keyring("private key container exceeds cap"));
+        if sealed_private.is_empty() || sealed_private.len() > PRIVATE_CAP {
+            return Err(Error::invalid_keyring(
+                "private key container is empty or exceeds cap",
+            ));
         }
-        let fingerprint = self.import_public_der(public_der)?;
-        let path = self.private_path(&fingerprint)?;
-        atomic_create(&path, sealed_private, 0o600)?;
+        if sealed_private.first() != Some(&b'{') {
+            return Err(Error::invalid_keyring(
+                "private key material must be a protected jfcrypt container",
+            ));
+        }
+        let public = decode_public_key(public_der)?;
+        if encode_public_key(&public)? != public_der {
+            return Err(Error::invalid_keyring(
+                "public key is not canonical SPKI DER",
+            ));
+        }
+        let fingerprint = signing_fingerprint(&public)?;
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction().map_err(database_error)?;
+        insert_public(&transaction, &fingerprint, public_der)?;
+        insert_private(&transaction, &fingerprint, sealed_private)?;
+        transaction.commit().map_err(database_error)?;
         Ok(fingerprint)
     }
 
     pub fn read_public(&self, fingerprint: &str) -> Result<(String, MlDsaVerifyingKey)> {
-        self.ensure()?;
         let normalized = normalize_signing_fingerprint(fingerprint)?;
-        let path = self.public_path(&normalized)?;
-        let data = read_regular(&path, PUBLIC_CAP, false)?;
+        let connection = self.connection()?;
+        let data = connection
+            .query_row(
+                "SELECT public_der FROM keys WHERE fingerprint = ?1",
+                (&normalized,),
+                |row| row.get::<_, Vec<u8>>(0),
+            )
+            .optional()
+            .map_err(database_error)?
+            .ok_or_else(|| Error::invalid_keyring("public signing key not found"))?;
         let public = decode_public_key(&data)?;
         if encode_public_key(&public)? != data || signing_fingerprint(&public)? != normalized {
             return Err(Error::invalid_keyring(
@@ -118,37 +194,52 @@ impl Keyring {
 
     pub fn read_private(&self, fingerprint: &str) -> Result<Vec<u8>> {
         let (normalized, _) = self.read_public(fingerprint)?;
-        let path = self.private_path(&normalized)?;
-        read_regular(&path, PRIVATE_CAP, true)
+        let connection = self.connection()?;
+        connection
+            .query_row(
+                "SELECT sealed_private FROM private_keys WHERE fingerprint = ?1",
+                (&normalized,),
+                |row| row.get::<_, Vec<u8>>(0),
+            )
+            .optional()
+            .map_err(database_error)?
+            .ok_or_else(|| Error::invalid_keyring("private signing key not found"))
     }
 
     pub fn set_trust(&self, fingerprint: &str, trusted: bool) -> Result<()> {
-        self.ensure()?;
         let (normalized, _) = self.read_public(fingerprint)?;
-        let path = self.trust_path(&normalized)?;
-        let contents: &[u8] = if trusted {
-            b"trusted\n"
-        } else {
-            b"untrusted\n"
-        };
-        atomic_replace(&path, contents, 0o600)
+        let connection = self.connection()?;
+        connection
+            .execute(
+                "INSERT INTO trust(fingerprint, trusted) VALUES (?1, ?2)
+                 ON CONFLICT(fingerprint) DO UPDATE SET trusted = excluded.trusted",
+                (&normalized, i64::from(trusted)),
+            )
+            .map_err(database_error)?;
+        Ok(())
     }
 
     fn is_trusted(&self, fingerprint: &str) -> Result<bool> {
-        let path = self.trust_path(fingerprint)?;
-        match read_regular(&path, TRUST_CAP, true) {
-            Ok(contents) if contents == b"trusted\n" => Ok(true),
-            Ok(contents) if contents == b"untrusted\n" => Ok(false),
-            Ok(_) => Err(Error::invalid_keyring(
+        let normalized = normalize_signing_fingerprint(fingerprint)?;
+        let connection = self.connection()?;
+        let state = connection
+            .query_row(
+                "SELECT trusted FROM trust WHERE fingerprint = ?1",
+                (&normalized,),
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()
+            .map_err(database_error)?;
+        match state {
+            None | Some(0) => Ok(false),
+            Some(1) => Ok(true),
+            Some(_) => Err(Error::invalid_keyring(
                 "trust record is not exact trusted/untrusted state",
             )),
-            Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(error),
         }
     }
 
     pub fn trusted_public_key(&self, key_id: &[u8; 64]) -> Result<MlDsaVerifyingKey> {
-        self.ensure()?;
         let fingerprint = lower_hex(key_id);
         if !self.is_trusted(&fingerprint)? {
             return Err(Error::invalid_keyring(
@@ -165,50 +256,100 @@ impl Keyring {
     }
 
     pub fn list(&self) -> Result<Vec<KeyEntry>> {
-        self.ensure()?;
-        let private = fingerprint_names(&self.private_dir(), ".jfc")?;
-        let trusted = fingerprint_names(&self.trust_dir(), "")?;
-        let public = fingerprint_names(&self.public_dir(), ".der")?;
-        let mut entries = Vec::new();
-        for fingerprint in &public {
-            let (_, _) = self.read_public(fingerprint)?;
-            entries.push(KeyEntry {
-                fingerprint: fingerprint.clone(),
-                trusted: self.is_trusted(fingerprint)?,
-                has_private: private.contains(fingerprint),
-            });
+        let connection = self.connection()?;
+        let orphans = connection
+            .query_row(
+                "SELECT
+                     (SELECT COUNT(*) FROM private_keys AS p
+                      LEFT JOIN keys AS k ON k.fingerprint = p.fingerprint
+                      WHERE k.fingerprint IS NULL)
+                     +
+                     (SELECT COUNT(*) FROM trust AS t
+                      LEFT JOIN keys AS k ON k.fingerprint = t.fingerprint
+                      WHERE k.fingerprint IS NULL)",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .map_err(database_error)?;
+        if orphans != 0 {
+            return Err(Error::invalid_keyring(
+                "private/trust entry has no matching public key",
+            ));
         }
-        for fingerprint in private.union(&trusted) {
-            if !public.contains(fingerprint) {
+        let mut statement = connection
+            .prepare(
+                "SELECT k.fingerprint, k.public_der,
+                        COALESCE(t.trusted, 0),
+                        EXISTS(SELECT 1 FROM private_keys AS p WHERE p.fingerprint = k.fingerprint)
+                 FROM keys AS k
+                 LEFT JOIN trust AS t ON t.fingerprint = k.fingerprint
+                 ORDER BY k.fingerprint",
+            )
+            .map_err(database_error)?;
+        let mut rows = statement.query([]).map_err(database_error)?;
+        let mut entries = Vec::new();
+        while let Some(row) = rows.next().map_err(database_error)? {
+            let fingerprint: String = row.get(0).map_err(database_error)?;
+            let data: Vec<u8> = row.get(1).map_err(database_error)?;
+            let trusted = match row.get::<_, i64>(2).map_err(database_error)? {
+                0 => false,
+                1 => true,
+                _ => {
+                    return Err(Error::invalid_keyring(
+                        "trust record is not exact trusted/untrusted state",
+                    ));
+                }
+            };
+            let has_private = row.get::<_, i64>(3).map_err(database_error)? != 0;
+            let public = decode_public_key(&data)?;
+            if encode_public_key(&public)? != data || signing_fingerprint(&public)? != fingerprint {
                 return Err(Error::invalid_keyring(
-                    "private/trust entry has no matching public key",
+                    "public key filename/content fingerprint mismatch",
                 ));
             }
+            entries.push(KeyEntry {
+                fingerprint,
+                trusted,
+                has_private,
+            });
         }
-        entries.sort_by(|left, right| left.fingerprint.cmp(&right.fingerprint));
         Ok(entries)
     }
 
     fn configured_default(&self) -> Result<Option<String>> {
-        self.ensure()?;
-        let path = self.root.join("config");
-        let contents = match read_regular(&path, CONFIG_CAP, true) {
-            Ok(contents) => contents,
-            Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(None)
-            }
-            Err(error) => return Err(error),
-        };
-        let text = std::str::from_utf8(&contents)
-            .map_err(|_| Error::invalid_keyring("config is not UTF-8"))?;
-        let fingerprint = text
-            .strip_prefix("default-key=")
-            .and_then(|value| value.strip_suffix('\n'))
-            .filter(|value| !value.contains('\n'))
-            .ok_or_else(|| {
-                Error::invalid_keyring("config must be exactly default-key=FULL_FINGERPRINT")
-            })?;
-        normalize_signing_fingerprint(fingerprint).map(Some)
+        let connection = self.connection()?;
+        connection
+            .query_row(
+                "SELECT value FROM config WHERE key = 'default-key'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(database_error)?
+            .map(|fingerprint| normalize_signing_fingerprint(&fingerprint))
+            .transpose()
+    }
+
+    pub fn set_default(&self, fingerprint: &str) -> Result<()> {
+        let (normalized, _) = self.read_public(fingerprint)?;
+        self.read_private(&normalized)?;
+        let connection = self.connection()?;
+        connection
+            .execute(
+                "INSERT INTO config(key, value) VALUES ('default-key', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (&normalized,),
+            )
+            .map_err(database_error)?;
+        Ok(())
+    }
+
+    pub fn clear_default(&self) -> Result<()> {
+        let connection = self.connection()?;
+        connection
+            .execute("DELETE FROM config WHERE key = 'default-key'", ())
+            .map_err(database_error)?;
+        Ok(())
     }
 
     pub fn default_fingerprint(&self) -> Result<Option<String>> {
@@ -222,9 +363,16 @@ impl Keyring {
 
     pub fn delete_private(&self, fingerprint: &str) -> Result<()> {
         let (normalized, _) = self.read_public(fingerprint)?;
-        let path = self.private_path(&normalized)?;
-        let _ = read_regular(&path, PRIVATE_CAP, true)?;
-        fs::remove_file(path)?;
+        let connection = self.connection()?;
+        let removed = connection
+            .execute(
+                "DELETE FROM private_keys WHERE fingerprint = ?1",
+                (&normalized,),
+            )
+            .map_err(database_error)?;
+        if removed != 1 {
+            return Err(Error::invalid_keyring("private signing key not found"));
+        }
         Ok(())
     }
 
@@ -232,108 +380,270 @@ impl Keyring {
         let (normalized, _) = self.read_public(fingerprint)?;
         if self.configured_default()?.as_deref() == Some(normalized.as_str()) {
             return Err(Error::invalid_keyring(
-                "remove the default-key config before deleting its public key",
+                "clear the default with --clear-default-key before deleting its public key",
             ));
         }
-        let private = self.private_path(&normalized)?;
-        if fs::symlink_metadata(&private).is_ok() {
+        let connection = self.connection()?;
+        let has_private = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM private_keys WHERE fingerprint = ?1)",
+                (&normalized,),
+                |row| row.get::<_, i64>(0),
+            )
+            .map_err(database_error)?
+            != 0;
+        if has_private {
             return Err(Error::invalid_keyring(
                 "private key exists; use --delete-secret-key first",
             ));
         }
-        fs::remove_file(self.public_path(&normalized)?)?;
-        let trust = self.trust_path(&normalized)?;
-        match fs::remove_file(&trust) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
+        connection
+            .execute("DELETE FROM keys WHERE fingerprint = ?1", (&normalized,))
+            .map_err(database_error)?;
         Ok(())
     }
 }
 
-fn lower_hex(data: &[u8]) -> String {
-    data.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-fn secure_root(root: &Path) -> Result<()> {
-    if root.as_os_str().is_empty() {
-        return Err(Error::invalid_keyring("empty keyring root"));
-    }
-    let absolute = if root.is_absolute() {
-        root.to_path_buf()
-    } else {
-        std::env::current_dir()?.join(root)
-    };
-    let mut current = PathBuf::new();
-    for component in absolute.components() {
-        match component {
-            Component::RootDir | Component::Prefix(_) => current.push(component.as_os_str()),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                return Err(Error::invalid_keyring("keyring root may not contain '..'"))
-            }
-            Component::Normal(part) => {
-                current.push(part);
-                secure_directory(&current, current == absolute)?;
-            }
-        }
+fn insert_public(transaction: &Transaction, fingerprint: &str, data: &[u8]) -> Result<()> {
+    transaction
+        .execute(
+            "INSERT OR IGNORE INTO keys(fingerprint, public_der) VALUES (?1, ?2)",
+            (fingerprint, data),
+        )
+        .map_err(database_error)?;
+    let stored = transaction
+        .query_row(
+            "SELECT public_der FROM keys WHERE fingerprint = ?1",
+            (fingerprint,),
+            |row| row.get::<_, Vec<u8>>(0),
+        )
+        .map_err(database_error)?;
+    if stored != data {
+        return Err(Error::invalid_keyring(
+            "refusing to overwrite different existing key material",
+        ));
     }
     Ok(())
 }
 
-fn secure_directory(path: &Path, check_permissions: bool) -> Result<()> {
-    match fs::symlink_metadata(path) {
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let creation = {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::DirBuilderExt;
-                    let mut builder = fs::DirBuilder::new();
-                    builder.mode(0o700);
-                    builder.create(path)
-                }
-                #[cfg(not(unix))]
-                {
-                    fs::create_dir(path)
-                }
-            };
-            if let Err(error) = creation {
-                // A concurrent initializer may win the create race. Its result
-                // is not trusted blindly: metadata, type, symlink, ownership,
-                // and permissions are still validated immediately below.
-                if error.kind() != std::io::ErrorKind::AlreadyExists {
-                    return Err(error.into());
-                }
-            }
+fn insert_private(transaction: &Transaction, fingerprint: &str, data: &[u8]) -> Result<()> {
+    transaction
+        .execute(
+            "INSERT OR IGNORE INTO private_keys(fingerprint, sealed_private) VALUES (?1, ?2)",
+            (fingerprint, data),
+        )
+        .map_err(database_error)?;
+    let stored = transaction
+        .query_row(
+            "SELECT sealed_private FROM private_keys WHERE fingerprint = ?1",
+            (fingerprint,),
+            |row| row.get::<_, Vec<u8>>(0),
+        )
+        .map_err(database_error)?;
+    if stored != data {
+        return Err(Error::invalid_keyring(
+            "refusing to overwrite different existing key material",
+        ));
+    }
+    Ok(())
+}
+
+fn migrate_legacy(root: &Path, connection: &mut Connection) -> Result<()> {
+    let migrated = connection
+        .query_row(
+            "SELECT value FROM metadata WHERE key = 'legacy-migrated'",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .map_err(database_error)?;
+    match migrated.as_str() {
+        "1" => return Ok(()),
+        "0" => {}
+        _ => return Err(Error::invalid_keyring("invalid legacy migration state")),
+    }
+    let has_legacy = ["public", "private", "trust", "config"]
+        .iter()
+        .any(|name| fs::symlink_metadata(root.join(name)).is_ok());
+    if !has_legacy {
+        connection
+            .execute(
+                "UPDATE metadata SET value = '1' WHERE key = 'legacy-migrated'",
+                (),
+            )
+            .map_err(database_error)?;
+        return Ok(());
+    }
+
+    for name in ["public", "private", "trust"] {
+        secure_directory(&root.join(name), true)?;
+    }
+    let public_names = legacy_fingerprint_names(&root.join("public"), ".der")?;
+    let private_names = legacy_fingerprint_names(&root.join("private"), ".jfc")?;
+    let trust_names = legacy_fingerprint_names(&root.join("trust"), "")?;
+    for fingerprint in private_names.union(&trust_names) {
+        if !public_names.contains(fingerprint) {
+            return Err(Error::invalid_keyring(
+                "private/trust entry has no matching public key",
+            ));
         }
-        Err(error) => return Err(error.into()),
     }
-    let metadata = fs::symlink_metadata(path)?;
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        return Err(Error::invalid_keyring(format!(
-            "{} is not a non-symlink directory",
-            path.display()
-        )));
+
+    let mut publics = Vec::new();
+    for fingerprint in &public_names {
+        let data = read_legacy_regular(
+            &root.join("public").join(format!("{fingerprint}.der")),
+            PUBLIC_CAP,
+            false,
+        )?;
+        let public = decode_public_key(&data)?;
+        if encode_public_key(&public)? != data || signing_fingerprint(&public)? != *fingerprint {
+            return Err(Error::invalid_keyring(
+                "public key filename/content fingerprint mismatch",
+            ));
+        }
+        publics.push((fingerprint.clone(), data));
     }
-    #[cfg(unix)]
-    if check_permissions {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        if metadata.permissions().mode() & 0o077 != 0
-            || metadata.uid() != unsafe { libc::geteuid() }
-        {
+    let mut private_keys = Vec::new();
+    for fingerprint in &private_names {
+        let data = read_legacy_regular(
+            &root.join("private").join(format!("{fingerprint}.jfc")),
+            PRIVATE_CAP,
+            true,
+        )?;
+        if data.first() != Some(&b'{') {
+            return Err(Error::invalid_keyring(
+                "private key material must be a protected jfcrypt container",
+            ));
+        }
+        private_keys.push((fingerprint.clone(), data));
+    }
+    let mut trust = Vec::new();
+    for fingerprint in &trust_names {
+        let contents = read_legacy_regular(&root.join("trust").join(fingerprint), TRUST_CAP, true)?;
+        let state = match &contents[..] {
+            b"trusted\n" => 1,
+            b"untrusted\n" => 0,
+            _ => {
+                return Err(Error::invalid_keyring(
+                    "trust record is not exact trusted/untrusted state",
+                ));
+            }
+        };
+        trust.push((fingerprint.clone(), state));
+    }
+    let default_key = match read_legacy_regular(&root.join("config"), CONFIG_CAP, true) {
+        Ok(contents) => {
+            let text = std::str::from_utf8(&contents)
+                .map_err(|_| Error::invalid_keyring("config is not UTF-8"))?;
+            let fingerprint = text
+                .strip_prefix("default-key=")
+                .and_then(|value| value.strip_suffix('\n'))
+                .filter(|value| !value.contains('\n'))
+                .ok_or_else(|| {
+                    Error::invalid_keyring("config must be exactly default-key=FULL_FINGERPRINT")
+                })?;
+            let normalized = normalize_signing_fingerprint(fingerprint)?;
+            if !private_names.contains(&normalized) {
+                return Err(Error::invalid_keyring("private signing key not found"));
+            }
+            Some(normalized)
+        }
+        Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
+
+    let transaction = connection.transaction().map_err(database_error)?;
+    for (fingerprint, data) in publics {
+        insert_public(&transaction, &fingerprint, &data)?;
+    }
+    for (fingerprint, data) in private_keys {
+        insert_private(&transaction, &fingerprint, &data)?;
+    }
+    for (fingerprint, state) in trust {
+        transaction
+            .execute(
+                "INSERT OR IGNORE INTO trust(fingerprint, trusted) VALUES (?1, ?2)",
+                (&fingerprint, state),
+            )
+            .map_err(database_error)?;
+        let existing = transaction
+            .query_row(
+                "SELECT trusted FROM trust WHERE fingerprint = ?1",
+                (&fingerprint,),
+                |row| row.get::<_, i64>(0),
+            )
+            .map_err(database_error)?;
+        if existing != state {
+            return Err(Error::invalid_keyring(
+                "legacy trust conflicts with existing SQLite trust state",
+            ));
+        }
+    }
+    if let Some(fingerprint) = default_key {
+        transaction
+            .execute(
+                "INSERT OR IGNORE INTO config(key, value) VALUES ('default-key', ?1)",
+                (&fingerprint,),
+            )
+            .map_err(database_error)?;
+        let existing = transaction
+            .query_row(
+                "SELECT value FROM config WHERE key = 'default-key'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .map_err(database_error)?;
+        if existing != fingerprint {
+            return Err(Error::invalid_keyring(
+                "legacy default-key conflicts with existing SQLite default",
+            ));
+        }
+    }
+    transaction
+        .execute(
+            "UPDATE metadata SET value = '1' WHERE key = 'legacy-migrated'",
+            (),
+        )
+        .map_err(database_error)?;
+    transaction.commit().map_err(database_error)?;
+    Ok(())
+}
+
+fn legacy_fingerprint_names(
+    directory: &Path,
+    suffix: &str,
+) -> Result<std::collections::BTreeSet<String>> {
+    let mut names = std::collections::BTreeSet::new();
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let fingerprint = name
+            .strip_suffix(suffix)
+            .filter(|value| value.len() == 128)
+            .ok_or_else(|| {
+                Error::invalid_keyring(format!("unexpected keyring filename: {name}"))
+            })?;
+        let normalized = normalize_signing_fingerprint(fingerprint)?;
+        if name != format!("{normalized}{suffix}") {
             return Err(Error::invalid_keyring(format!(
-                "{} must be owned by the caller and mode 0700",
-                path.display()
+                "noncanonical keyring filename: {name}"
             )));
         }
+        let _ = read_legacy_regular(
+            &entry.path(),
+            if suffix == ".der" {
+                PUBLIC_CAP
+            } else {
+                PRIVATE_CAP
+            },
+            suffix != ".der",
+        )?;
+        names.insert(normalized);
     }
-    let _ = check_permissions;
-    Ok(())
+    Ok(names)
 }
 
-fn read_regular(path: &Path, cap: usize, sensitive: bool) -> Result<Vec<u8>> {
+fn read_legacy_regular(path: &Path, cap: usize, sensitive: bool) -> Result<Vec<u8>> {
     let metadata = fs::symlink_metadata(path)?;
     if !metadata.file_type().is_file() {
         return Err(Error::invalid_keyring(format!(
@@ -372,119 +682,239 @@ fn read_regular(path: &Path, cap: usize, sensitive: bool) -> Result<Vec<u8>> {
     Ok(data)
 }
 
-fn temporary_path(target: &Path) -> PathBuf {
-    let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    target.with_file_name(format!(
-        ".{}.tmp.{}.{}",
-        target
-            .file_name()
-            .expect("keyring target has a filename")
-            .to_string_lossy(),
-        std::process::id(),
-        counter
-    ))
+fn validate_migration_sentinel(path: &Path) -> Result<()> {
+    let contents = read_legacy_regular(path, 64, true)?;
+    if contents != MIGRATION_SENTINEL_CONTENT {
+        return Err(Error::invalid_keyring(format!(
+            "{} is not an exact SQLite migration sentinel",
+            path.display()
+        )));
+    }
+    Ok(())
 }
 
-fn write_temp(target: &Path, data: &[u8], mode: u32) -> Result<PathBuf> {
-    let temporary = temporary_path(target);
-    let result = (|| {
+fn ensure_migration_sentinel(root: &Path) -> Result<()> {
+    let target = root.join(MIGRATION_SENTINEL_NAME);
+    if fs::symlink_metadata(&target).is_ok() {
+        return validate_migration_sentinel(&target);
+    }
+    let counter = SENTINEL_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let temporary = target.with_file_name(format!(
+        ".{MIGRATION_SENTINEL_NAME}.tmp.{}.{counter}",
+        std::process::id()
+    ));
+    let creation = {
         #[cfg(unix)]
-        let mut file = {
+        {
             use std::os::unix::fs::OpenOptionsExt;
             fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
-                .mode(mode)
-                .open(&temporary)?
-        };
+                .mode(0o600)
+                .open(&temporary)
+        }
         #[cfg(not(unix))]
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)?;
-        std::io::Write::write_all(&mut file, data)?;
+        {
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temporary)
+        }
+    };
+    let mut file = match creation {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            if fs::symlink_metadata(&target).is_ok() {
+                return validate_migration_sentinel(&target);
+            }
+            return Err(error.into());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let written = (|| {
+        std::io::Write::write_all(&mut file, MIGRATION_SENTINEL_CONTENT)?;
         std::io::Write::flush(&mut file)?;
         file.sync_all()?;
-        Ok(file)
+        Ok(())
     })();
-    match result {
-        Ok(file) => {
-            drop(file);
-            Ok(temporary)
-        }
-        Err(error) => {
-            let _ = fs::remove_file(&temporary);
-            Err(error)
-        }
+    drop(file);
+    if let Err(error) = written {
+        let _ = fs::remove_file(&temporary);
+        return Err(error);
     }
-}
-
-fn atomic_create(target: &Path, data: &[u8], mode: u32) -> Result<()> {
-    if let Ok(existing) = read_regular(target, data.len().max(1), mode == 0o600) {
-        if existing == data {
-            return Ok(());
-        }
-        return Err(Error::invalid_keyring(
-            "refusing to overwrite different existing key material",
-        ));
-    }
-    let temporary = write_temp(target, data, mode)?;
-    match fs::hard_link(&temporary, target) {
+    match fs::hard_link(&temporary, &target) {
         Ok(()) => {
             fs::remove_file(&temporary)?;
-            Ok(())
+            validate_migration_sentinel(&target)
         }
         Err(error) => {
             let _ = fs::remove_file(&temporary);
-            if error.kind() == std::io::ErrorKind::AlreadyExists
-                && read_regular(target, data.len().max(1), mode == 0o600)? == data
-            {
-                return Ok(());
+            if error.kind() == std::io::ErrorKind::AlreadyExists {
+                validate_migration_sentinel(&target)
+            } else {
+                Err(error.into())
             }
-            Err(error.into())
         }
     }
 }
 
-fn atomic_replace(target: &Path, data: &[u8], mode: u32) -> Result<()> {
-    let temporary = write_temp(target, data, mode)?;
-    match fs::rename(&temporary, target) {
-        Ok(()) => Ok(()),
-        Err(error) => {
-            let _ = fs::remove_file(&temporary);
-            Err(error.into())
+fn database_error(error: rusqlite::Error) -> Error {
+    Error::invalid_keyring(format!("SQLite keyring error: {error}"))
+}
+
+fn lower_hex(data: &[u8]) -> String {
+    data.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn ensure_database_file(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => validate_database_metadata(path, &metadata),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let creation = {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .mode(0o600)
+                        .open(path)
+                }
+                #[cfg(not(unix))]
+                {
+                    fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(path)
+                }
+            };
+            match creation {
+                Ok(_) => validate_database_metadata(path, &fs::symlink_metadata(path)?),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    validate_database_metadata(path, &fs::symlink_metadata(path)?)
+                }
+                Err(error) => Err(error.into()),
+            }
         }
+        Err(error) => Err(error.into()),
     }
 }
 
-fn fingerprint_names(directory: &Path, suffix: &str) -> Result<std::collections::BTreeSet<String>> {
-    let mut names = std::collections::BTreeSet::new();
-    for entry in fs::read_dir(directory)? {
-        let entry = entry?;
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let fingerprint = name
-            .strip_suffix(suffix)
-            .filter(|value| value.len() == 128)
-            .ok_or_else(|| {
-                Error::invalid_keyring(format!("unexpected keyring filename: {name}"))
-            })?;
-        let normalized = normalize_signing_fingerprint(fingerprint)?;
-        if name != format!("{normalized}{suffix}") {
+fn validate_database_metadata(path: &Path, metadata: &fs::Metadata) -> Result<()> {
+    if !metadata.file_type().is_file() {
+        return Err(Error::invalid_keyring(format!(
+            "{} is not a regular non-symlink file",
+            path.display()
+        )));
+    }
+    if metadata.len() > DATABASE_CAP {
+        return Err(Error::invalid_keyring(format!(
+            "{} exceeds its size cap",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o077 != 0 {
             return Err(Error::invalid_keyring(format!(
-                "noncanonical keyring filename: {name}"
+                "{} has unsafe permissions",
+                path.display()
             )));
         }
-        let path = entry.path();
-        let _ = read_regular(
-            &path,
-            if suffix == ".der" {
-                PUBLIC_CAP
-            } else {
-                PRIVATE_CAP
-            },
-            suffix != ".der",
-        )?;
-        names.insert(normalized);
     }
-    Ok(names)
+    Ok(())
+}
+
+fn secure_root(root: &Path) -> Result<()> {
+    if root.as_os_str().is_empty() {
+        return Err(Error::invalid_keyring("empty keyring root"));
+    }
+    let absolute = if root.is_absolute() {
+        root.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(root)
+    };
+    let mut current = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::RootDir | Component::Prefix(_) => current.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(Error::invalid_keyring("keyring root may not contain '..'"));
+            }
+            Component::Normal(part) => {
+                current.push(part);
+                secure_directory(&current, current == absolute)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn secure_directory(path: &Path, check_permissions: bool) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let creation = {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    let mut builder = fs::DirBuilder::new();
+                    builder.mode(0o700).create(path)
+                }
+                #[cfg(not(unix))]
+                {
+                    fs::create_dir(path)
+                }
+            };
+            if let Err(error) = creation {
+                if error.kind() != std::io::ErrorKind::AlreadyExists {
+                    return Err(error.into());
+                }
+            }
+        }
+        Err(error) => return Err(error.into()),
+    }
+    let metadata = fs::symlink_metadata(path)?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(Error::invalid_keyring(format!(
+            "{} is not a non-symlink directory",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    if check_permissions {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if metadata.permissions().mode() & 0o077 != 0
+            || metadata.uid() != unsafe { libc::geteuid() }
+        {
+            return Err(Error::invalid_keyring(format!(
+                "{} must be owned by the caller and mode 0700",
+                path.display()
+            )));
+        }
+    }
+    let _ = check_permissions;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preexisting_sentinel_temporary_is_not_deleted() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let target = root.join(MIGRATION_SENTINEL_NAME);
+        let counter = SENTINEL_COUNTER.load(Ordering::Relaxed);
+        let temporary = target.with_file_name(format!(
+            ".{MIGRATION_SENTINEL_NAME}.tmp.{}.{counter}",
+            std::process::id()
+        ));
+        fs::write(&temporary, b"pre-existing owner").unwrap();
+        assert!(ensure_migration_sentinel(root).is_err());
+        assert_eq!(fs::read(&temporary).unwrap(), b"pre-existing owner");
+    }
 }

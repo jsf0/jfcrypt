@@ -120,11 +120,15 @@ pub(crate) fn read_signing_private_document(
     }
 }
 
-pub(crate) fn load_signing_private_key(
-    path: &str,
+pub(crate) fn load_signing_private_bytes(
+    data: Zeroizing<Vec<u8>>,
     passphrase_fd: Option<i32>,
 ) -> Result<MlDsaSigningKey, Box<dyn std::error::Error>> {
-    let data = read_signing_private_document(path, PRIVATE_KEY_FILE_CAP)?;
+    let data = if data.starts_with(b"-----BEGIN JFCRYPT PRIVATE KEY-----") {
+        Zeroizing::new(armor_decode(ArmorType::PrivateKey, &data)?)
+    } else {
+        data
+    };
     if data.len() == 54 {
         return decode_private_key(&data)
             .map_err(|error| -> Box<dyn std::error::Error> { Box::new(error) });
@@ -136,6 +140,16 @@ pub(crate) fn load_signing_private_key(
     let result = decrypt_private_key(&data, &passphrase);
     passphrase.zeroize();
     result.map_err(|error| -> Box<dyn std::error::Error> { Box::new(error) })
+}
+
+pub(crate) fn load_signing_private_key(
+    path: &str,
+    passphrase_fd: Option<i32>,
+) -> Result<MlDsaSigningKey, Box<dyn std::error::Error>> {
+    load_signing_private_bytes(
+        read_capped_regular_file(path, PRIVATE_KEY_FILE_CAP)?,
+        passphrase_fd,
+    )
 }
 
 pub(crate) fn preflight_new_output(
