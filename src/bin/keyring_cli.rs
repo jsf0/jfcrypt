@@ -134,9 +134,9 @@ pub(crate) fn run_command(
     opts: &Options,
 ) -> Result<(), Box<dyn std::error::Error>> {
     match command {
-        "--generate-key" => {
+        "--keyring-keygen" | "--generate-key" => {
             if !co.positional.is_empty() {
-                return Err("--generate-key takes no positional arguments".into());
+                return Err(format!("{command} takes no positional arguments").into());
             }
             generate_key(co, opts)
         }
@@ -153,8 +153,12 @@ pub(crate) fn run_command(
             keyring(co)?.set_trust(&co.positional[0], command == "--trust-key")?;
             Ok(())
         }
-        "--list-keys" | "--fingerprint" => list_keys(co, false),
-        "--list-secret-keys" => list_keys(co, true),
+        "--list-keys" | "--fingerprint" | "--list-secret-keys" => {
+            if !co.positional.is_empty() {
+                return Err(format!("{command} takes no positional arguments").into());
+            }
+            list_keys(co, command == "--list-secret-keys")
+        }
         "--export" | "--export-secret-key" => {
             if co.positional.len() != 1 {
                 return Err(format!("{command} requires one full fingerprint").into());

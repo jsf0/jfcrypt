@@ -35,8 +35,12 @@ jfcrypt --info backup.tar.jfc
 ```
 
 With a file argument, output is auto-named: encryption appends `.jfc`, and
-decryption strips it. Without a file argument, jfcrypt reads stdin and writes
-stdout for piping.
+decryption strips it. Attached restores also strip `.jfc.signed` or
+`.jfc.signed.asc` when using those conventional names. Without a file argument,
+jfcrypt reads stdin and writes stdout for piping.
+
+Value options accept both `--option=VALUE` and `--option VALUE`, including the
+short forms (`-o=PATH` and `-o PATH`). The command must be the first argument.
 
 `--verify` can verify a signature or an attached container, and can authenticate
 legacy AEAD input. Use `--verify-aead` to explicitly request AEAD-only
@@ -117,7 +121,8 @@ For the complete command and option reference, run `jfcrypt --help` or
 
 ML-DSA-87 signing keys are independent of X-Wing encryption keys. Detached
 signatures cover the exact ciphertext bytes; attached containers carry the
-signature with the ciphertext.
+signature with the ciphertext. Use `jfcrypt --keyring-keygen` to generate a
+protected keyring signing key; `--generate-key` remains an alias.
 
 ```bash
 jfcrypt --signing-keygen signer

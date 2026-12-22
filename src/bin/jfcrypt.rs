@@ -2,8 +2,8 @@
 //!
 //! Matches the Go CLI's flags and subcommands; see `printUsage` in
 //! `cmd/jfcrypt/main.go`. Uses manual argv parsing (rather than clap's
-//! derive) so the unusual `--encrypt`/`-e` + `-m=SIZE` style is preserved
-//! exactly.
+//! derive) so the command-first style and both `--opt=VALUE` and
+//! `--opt VALUE` forms are preserved.
 
 use std::fs;
 use std::io::{self, BufReader, Cursor, Read, Write};
@@ -75,19 +75,368 @@ struct CliOpts {
     keyring_home: Option<String>,
     local_user: Option<String>,
     positional: Vec<String>,
+    provided: Vec<String>,
+}
+
+fn canonical_command(command: &str) -> &str {
+    match command {
+        "-e" => "--encrypt",
+        "-d" => "--decrypt",
+        "-V" => "--verify",
+        "-h" => "--help",
+        "-v" => "--version",
+        "--generate-key" => "--keyring-keygen",
+        other => other,
+    }
+}
+
+fn canonical_option(option: &str) -> &str {
+    match option {
+        "-b" | "--armor" | "-a" => "--base64",
+        "-m" => "--memory",
+        "-i" => "--iterations",
+        "-k" => "--keyfile",
+        "-u" => "--local-user",
+        "-o" => "--output",
+        "--pass-fd" => "--passphrase-fd",
+        other => other,
+    }
+}
+
+fn allowed_options(command: &str) -> Option<&'static [&'static str]> {
+    let allowed: &[&str] = match canonical_command(command) {
+        "--encrypt" => &[
+            "--base64",
+            "--memory",
+            "--iterations",
+            "--keyfile",
+            "--pubkey",
+            "--pubkey-fingerprint",
+            // Checked below for a more specific error.
+            "--privkey",
+            "--passphrase-fd",
+            "--output",
+            "--signing-key",
+            "--local-user",
+            "--signature-output",
+            "--signed-output",
+            "--signature-armor",
+            "--jfcrypt-home",
+        ],
+        "--decrypt" => &[
+            "--privkey",
+            "--keyfile",
+            "--passphrase-fd",
+            // Checked below for a more specific error.
+            "--pubkey",
+            "--output",
+            "--require-signature",
+            "--signature",
+            "--verify-key",
+            "--verify-key-fingerprint",
+            "--jfcrypt-home",
+        ],
+        "--verify" => &[
+            "--privkey",
+            "--keyfile",
+            "--passphrase-fd",
+            // These have command-specific diagnostics below.
+            "--pubkey",
+            "--output",
+            "--require-signature",
+            "--signature",
+            "--verify-key",
+            "--verify-key-fingerprint",
+            "--jfcrypt-home",
+        ],
+        "--verify-aead" => &[
+            "--privkey",
+            "--keyfile",
+            "--passphrase-fd",
+            // These have command-specific diagnostics below.
+            "--output",
+            "--require-signature",
+            "--signature",
+            "--verify-key",
+            "--verify-key-fingerprint",
+        ],
+        "--verify-signature" => &[
+            "--verify-key",
+            "--verify-key-fingerprint",
+            "--jfcrypt-home",
+            // Checked below for a more specific error.
+            "--output",
+        ],
+        "--detach-sign" => &[
+            "--signing-key",
+            "--local-user",
+            "--signature-output",
+            "--base64",
+            "--signature-armor",
+            "--passphrase-fd",
+            "--jfcrypt-home",
+        ],
+        "--sign" => &[
+            "--signing-key",
+            "--local-user",
+            "--signed-output",
+            // Checked below for a more specific error.
+            "--signature-output",
+            "--base64",
+            "--signature-armor",
+            "--passphrase-fd",
+            "--jfcrypt-home",
+        ],
+        "--info" | "--version" => &[],
+        "--keygen" | "--signing-keygen" => &[
+            "--memory",
+            "--iterations",
+            "--no-passphrase",
+            "--passphrase-fd",
+        ],
+        "--keyring-keygen" | "--import" => &[
+            "--memory",
+            "--iterations",
+            "--passphrase-fd",
+            "--jfcrypt-home",
+        ],
+        "--export" | "--export-secret-key" => &["--base64", "--output", "--jfcrypt-home"],
+        "--list-keys"
+        | "--list-secret-keys"
+        | "--fingerprint"
+        | "--trust-key"
+        | "--untrust-key"
+        | "--default-key"
+        | "--clear-default-key"
+        | "--delete-key"
+        | "--delete-secret-key" => &["--jfcrypt-home"],
+        _ => return None,
+    };
+    Some(allowed)
+}
+
+fn validate_command_options(command: &str, co: &CliOpts) -> Result<(), Box<dyn std::error::Error>> {
+    let Some(allowed) = allowed_options(command) else {
+        return Ok(());
+    };
+    for provided in &co.provided {
+        let option = canonical_option(provided);
+        if !allowed.contains(&option) {
+            return Err(format!(
+                "{option} cannot be used with {}",
+                canonical_command(command)
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
+fn print_command_help(command: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let (usage, description) = match canonical_command(command) {
+        "--encrypt" => (
+            "jfcrypt --encrypt [options] [file]",
+            "Encrypt a file or STDIN.",
+        ),
+        "--decrypt" => (
+            "jfcrypt --decrypt [options] [file]",
+            "Decrypt; attached containers are signature-verified.",
+        ),
+        "--verify" => (
+            "jfcrypt --verify [options] [ATTACHED | SIG DATA | FILE]",
+            "Verify attached, detached, or legacy AEAD input.",
+        ),
+        "--verify-aead" => (
+            "jfcrypt --verify-aead [options] [file]",
+            "Explicitly verify legacy whole-file AEAD input.",
+        ),
+        "--verify-signature" => (
+            "jfcrypt --verify-signature [options] ATTACHED | SIG DATA",
+            "Verify an attached container or detached signature.",
+        ),
+        "--detach-sign" => (
+            "jfcrypt --detach-sign [options] FILE",
+            "Create a detached ML-DSA signature.",
+        ),
+        "--sign" => (
+            "jfcrypt --sign [options] FILE",
+            "Create an attached signed ciphertext.",
+        ),
+        "--info" => (
+            "jfcrypt --info [file]",
+            "Show the header metadata of an encrypted file as JSON.",
+        ),
+        "--keygen" => (
+            "jfcrypt --keygen [options] [name]",
+            "Generate an X-Wing hybrid KEM keypair.",
+        ),
+        "--signing-keygen" => (
+            "jfcrypt --signing-keygen [options] [name]",
+            "Generate standalone ML-DSA-87 signing keys.",
+        ),
+        "--keyring-keygen" | "--generate-key" => (
+            "jfcrypt --keyring-keygen [options]",
+            "Generate a protected keyring signing key (--generate-key is an alias).",
+        ),
+        "--import" => (
+            "jfcrypt --import [options] FILE",
+            "Import binary or armored signing keys as untrusted.",
+        ),
+        "--export" => (
+            "jfcrypt --export [options] FP",
+            "Export a public signing key.",
+        ),
+        "--export-secret-key" => (
+            "jfcrypt --export-secret-key [options] FP",
+            "Export a protected private signing key.",
+        ),
+        "--list-keys" | "--fingerprint" => (
+            "jfcrypt --list-keys [options]",
+            "List signing keys and trust.",
+        ),
+        "--list-secret-keys" => (
+            "jfcrypt --list-secret-keys [options]",
+            "List fingerprints with private material.",
+        ),
+        "--trust-key" => (
+            "jfcrypt --trust-key [options] FP",
+            "Explicitly trust a full signing fingerprint.",
+        ),
+        "--untrust-key" => (
+            "jfcrypt --untrust-key [options] FP",
+            "Revoke local signing trust.",
+        ),
+        "--default-key" => (
+            "jfcrypt --default-key [options] FP",
+            "Set the default private signing key.",
+        ),
+        "--clear-default-key" => (
+            "jfcrypt --clear-default-key [options]",
+            "Clear the default signing-key selection.",
+        ),
+        "--delete-key" => (
+            "jfcrypt --delete-key [options] FP",
+            "Delete public/trust state without deleting private material.",
+        ),
+        "--delete-secret-key" => (
+            "jfcrypt --delete-secret-key [options] FP",
+            "Delete private signing material.",
+        ),
+        "--help" => (
+            "jfcrypt --help [command]",
+            "Show global or command-specific help.",
+        ),
+        "--version" => ("jfcrypt --version", "Show version information."),
+        "--completions" => (
+            "jfcrypt --completions SHELL",
+            "Print shell completions (bash, zsh, fish).",
+        ),
+        "--man" => ("jfcrypt --man", "Print the man page (troff)."),
+        "help" => (
+            "jfcrypt help [command]",
+            "Show global or command-specific help.",
+        ),
+        _ => return Err(format!("unknown command: {command}").into()),
+    };
+    println!("{usage}\n\n{description}\n\nRun 'jfcrypt --help' for the complete option reference.");
+    Ok(())
+}
+
+fn takes_separate_value(arg: &str) -> bool {
+    matches!(
+        arg,
+        "--memory"
+            | "-m"
+            | "--iterations"
+            | "-i"
+            | "--keyfile"
+            | "-k"
+            | "--pubkey"
+            | "--pubkey-fingerprint"
+            | "--privkey"
+            | "--signature-output"
+            | "--signed-output"
+            | "--signing-key"
+            | "--verify-key"
+            | "--verify-key-fingerprint"
+            | "--signature"
+            | "--jfcrypt-home"
+            | "--local-user"
+            | "-u"
+            | "--output"
+            | "-o"
+            | "--passphrase-fd"
+            | "--pass-fd"
+    )
+}
+
+fn normalize_option_values(args: &[String]) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    let mut normalized = Vec::with_capacity(args.len());
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        if takes_separate_value(arg) {
+            let Some(value) = args.get(index + 1) else {
+                return Err(format!("{arg} requires a value").into());
+            };
+            normalized.push(format!("{arg}={value}"));
+            index += 2;
+        } else {
+            normalized.push(arg.clone());
+            index += 1;
+        }
+    }
+    Ok(normalized)
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let argv: Vec<String> = std::env::args().collect();
     if argv.len() < 2 {
-        print_usage();
+        print_usage(false);
         return Err("no command specified".into());
     }
 
     let command = argv[1].clone();
 
+    if command == "help" {
+        if argv.len() > 3 {
+            return Err("help accepts at most one command".into());
+        }
+        if let Some(name) = argv.get(2) {
+            print_command_help(name)?;
+        } else {
+            print_usage(true);
+        }
+        return Ok(());
+    }
+    if command == "--help" || command == "-h" {
+        if argv.len() > 3 {
+            return Err("--help accepts at most one command".into());
+        }
+        if let Some(name) = argv.get(2) {
+            print_command_help(name)?;
+        } else {
+            print_usage(true);
+        }
+        return Ok(());
+    }
+    if argv
+        .iter()
+        .skip(2)
+        .any(|arg| arg == "--help" || arg == "-h")
+    {
+        print_command_help(&command)?;
+        return Ok(());
+    }
+
     // Hidden subcommands handled before normal parsing.
     if command == "--completions" {
+        if argv.len() < 3 {
+            return Err("--completions requires a shell argument (bash, zsh, fish)".into());
+        }
+        if argv.len() > 3 {
+            return Err("--completions takes exactly one shell argument".into());
+        }
         let shell = argv.get(2).map(|s| s.as_str()).unwrap_or("");
         let script = match shell {
             "bash" => BASH_COMPLETION,
@@ -100,13 +449,21 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     if command == "--man" {
+        if argv.len() != 2 {
+            return Err("--man takes no arguments".into());
+        }
         io::stdout().write_all(MAN_PAGE.as_bytes())?;
         return Ok(());
     }
 
     let mut co = CliOpts::default();
+    let normalized = normalize_option_values(&argv[2..])?;
 
-    for arg in argv.iter().skip(2) {
+    for arg in &normalized {
+        if arg.starts_with('-') {
+            let name = arg.split('=').next().unwrap_or(arg.as_str());
+            co.provided.push(name.to_string());
+        }
         if arg == "--base64" || arg == "-b" || arg == "--armor" || arg == "-a" {
             co.use_base64 = true;
         } else if let Some(v) = arg.strip_prefix("--memory=") {
@@ -202,6 +559,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .into(),
         );
     }
+    validate_command_options(&command, &co)?;
 
     match command.as_str() {
         "--encrypt" | "-e" => {
@@ -344,7 +702,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let output = co
                     .output_file
                     .clone()
-                    .or_else(|| input.strip_suffix(SEALED_EXT).map(str::to_string));
+                    .or_else(|| auto_plaintext_name(input));
                 let output = output.ok_or("attached plaintext output requires --output=PATH")?;
                 signing_cli::preflight_new_output(&output, "plaintext output")?;
                 let (mut data, inspection, public_key) = match (
@@ -388,7 +746,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let output = co
                     .output_file
                     .clone()
-                    .or_else(|| input.strip_suffix(SEALED_EXT).map(str::to_string));
+                    .or_else(|| auto_plaintext_name(input));
                 let output =
                     output.ok_or("cannot determine plaintext output name; use --output=PATH")?;
                 signing_cli::preflight_new_output(&output, "plaintext output")?;
@@ -515,10 +873,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             run_verify(&co)?;
         }
         "--info" => {
+            if co.positional.len() > 1 {
+                return Err("--info accepts at most one input file".into());
+            }
             let input_file = co.positional.first().cloned();
             run_info(input_file.as_deref())?;
         }
         "--keygen" => {
+            if co.positional.len() > 1 {
+                return Err("--keygen accepts at most one key name".into());
+            }
             let key_name = co
                 .positional
                 .first()
@@ -527,6 +891,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             run_keygen(&key_name, &opts, co.no_passphrase, co.passphrase_fd)?;
         }
         "--signing-keygen" => {
+            if co.positional.len() > 1 {
+                return Err("--signing-keygen accepts at most one key name".into());
+            }
             let key_name = co
                 .positional
                 .first()
@@ -629,7 +996,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 ),
             }
         }
-        "--generate-key"
+        "--keyring-keygen"
+        | "--generate-key"
         | "--import"
         | "--export"
         | "--export-secret-key"
@@ -645,13 +1013,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             keyring_cli::run_command(&command, &co, &opts)?;
         }
         "--help" | "-h" => {
-            print_usage();
+            print_usage(true);
         }
         "--version" | "-v" => {
+            if !co.positional.is_empty() {
+                return Err("--version takes no positional arguments".into());
+            }
             println!("jfcrypt version {}", VERSION);
         }
         other => {
-            print_usage();
+            print_usage(false);
             return Err(format!("unknown command: {}", other).into());
         }
     }
@@ -745,6 +1116,15 @@ impl Write for Out {
             }
         }
     }
+}
+
+fn auto_plaintext_name(input: &str) -> Option<String> {
+    for suffix in [".jfc.signed.asc", ".jfc.signed", SEALED_EXT] {
+        if let Some(stripped) = input.strip_suffix(suffix) {
+            return Some(stripped.to_string());
+        }
+    }
+    None
 }
 
 /// Open the input and prepare output streams without creating an output file.
@@ -1362,11 +1742,13 @@ fn trim_ascii(b: &[u8]) -> &[u8] {
     }
 }
 
-fn print_usage() {
+fn print_usage(to_stdout: bool) {
     let usage = r#"jfcrypt - Streaming authenticated encryption for large files
 
 USAGE:
     jfcrypt <command> [options] [file]
+
+    The command must be first. Value options accept --option=VALUE or --option VALUE.
 
 COMMANDS:
     --encrypt, -e       Encrypt (file or STDIN)
@@ -1378,14 +1760,17 @@ COMMANDS:
     --sign FILE         Write attached FILE.signed (or .signed.asc with -a)
     --info              Show header info (file or STDIN)
     --keygen [name]     Generate an X-Wing hybrid KEM keypair
-    --signing-keygen    Generate standalone ML-DSA-87 signing keys
-    --generate-key      Generate a protected keyring signing key
+    --signing-keygen [name]
+                        Generate standalone ML-DSA-87 signing keys
+    --keyring-keygen    Generate a protected keyring signing key
+    --generate-key      Alias for --keyring-keygen
     --import FILE         Import binary/armored signing keys (untrusted)
     --trust-key FP      Explicitly trust a full 128-hex fingerprint
     --untrust-key FP    Revoke local signing trust
     --default-key FP    Set the default private signing key
     --clear-default-key Clear the default signing-key selection
     --list-keys         List signing keys and trust
+    --fingerprint       Alias for --list-keys
     --list-secret-keys  List fingerprints with private material
     --export FP         Export a public signing key
     --export-secret-key FP
@@ -1397,6 +1782,7 @@ COMMANDS:
     --version, -v       Show version information
 
 OPTIONS:
+    Value options accept both --option=VALUE and --option VALUE (short forms too).
     --base64, -b              Use base64 encoding (text-safe but 33% larger)
     --armor, -a               Alias for --base64; standalone signing armor
     --signature-armor         Armor detached/attached signature output only
@@ -1429,6 +1815,7 @@ FILE ARGUMENTS:
     When a file is given, output is auto-named:
       jfcrypt -e backup.tar          -> backup.tar.jfc
       jfcrypt -d backup.tar.jfc      -> backup.tar
+      jfcrypt -d backup.tar.jfc.signed -> backup.tar
     Without a file, reads STDIN and writes STDOUT (for piping).
 
 PASSPHRASE:
@@ -1516,7 +1903,11 @@ SECURITY:
       instead of silently ignoring them; use --verify SIGNATURE DATA for signatures
 
 "#;
-    eprint!("{}", usage);
+    if to_stdout {
+        print!("{}", usage);
+    } else {
+        eprint!("{}", usage);
+    }
 }
 
 const BASH_COMPLETION: &str = r#"# bash completion for jfcrypt
@@ -1524,12 +1915,23 @@ _jfcrypt() {
     local cur prev words cword
     _init_completion || return
 
-    local commands="--encrypt -e --decrypt -d --verify -V --verify-aead --verify-signature --detach-sign --sign --info --keygen --signing-keygen --generate-key --import --export --export-secret-key --list-keys --list-secret-keys --fingerprint --trust-key --untrust-key --default-key --clear-default-key --delete-key --delete-secret-key --help -h --version -v"
+    local commands="--encrypt -e --decrypt -d --verify -V --verify-aead --verify-signature --detach-sign --sign --info --keygen --signing-keygen --keyring-keygen --generate-key --import --export --export-secret-key --list-keys --list-secret-keys --fingerprint --trust-key --untrust-key --default-key --clear-default-key --delete-key --delete-secret-key --help -h --version -v"
     local opts="--base64 -b --armor -a --signature-armor --memory= -m= --iterations= -i= --keyfile= -k= --pubkey= --pubkey-fingerprint= --privkey= --signing-key= --local-user= -u= --verify-key= --verify-key-fingerprint= --signature-output= --signed-output= --require-signature --signature= --jfcrypt-home= --output= -o= --no-passphrase --passphrase-fd= --pass-fd= --completions --man"
 
     case "$prev" in
         --completions)
             COMPREPLY=( $(compgen -W "bash zsh fish" -- "$cur") )
+            return 0
+            ;;
+        --memory|-m)
+            COMPREPLY=( $(compgen -W "auto 64M 256M 512M 1G 2G" -- "$cur") )
+            return 0
+            ;;
+        --iterations|-i|--passphrase-fd|--pass-fd|--pubkey-fingerprint|--verify-key-fingerprint|--local-user|-u)
+            return 0
+            ;;
+        --keyfile|-k|--pubkey|--privkey|--signing-key|--verify-key|--signature-output|--signed-output|--signature|--jfcrypt-home|--output|-o)
+            COMPREPLY=( $(compgen -f -- "$cur") )
             return 0
             ;;
     esac
@@ -1580,7 +1982,8 @@ _jfcrypt() {
         '--info[Show header info]'
         '--keygen[Generate hybrid X25519+ML-KEM-768 keypair]'
         '--signing-keygen[Generate standalone ML-DSA-87 keypair]'
-        '--generate-key[Generate protected keyring signing key]'
+        '--keyring-keygen[Generate protected keyring signing key]'
+        '--generate-key[Alias for --keyring-keygen]'
         '--import[Import a signing key as untrusted]'
         '--trust-key[Trust a full signing fingerprint]'
         '--untrust-key[Revoke signing trust]'
@@ -1625,7 +2028,7 @@ _jfcrypt() {
         '--jfcrypt-home=[Keyring root]:directory:_files'
         '--output=[Output file]:file:_files'
         '-o=[Output file]:file:_files'
-        '--no-passphrase[Skip passphrase on --keygen]'
+        '--no-passphrase[Skip private-key encryption during key generation]'
         '--completions[Print shell completions]:shell:(bash zsh fish)'
         '--man[Print man page]'
     )
@@ -1644,7 +2047,8 @@ complete -c jfcrypt -n '__fish_use_subcommand' -l verify-signature -d 'Verify si
 complete -c jfcrypt -n '__fish_use_subcommand' -l detach-sign -d 'Create detached ML-DSA signature'
 complete -c jfcrypt -n '__fish_use_subcommand' -l sign -d 'Create attached signed ciphertext'
 complete -c jfcrypt -n '__fish_use_subcommand' -l signing-keygen -d 'Generate standalone ML-DSA keypair'
-complete -c jfcrypt -n '__fish_use_subcommand' -l generate-key -d 'Generate keyring signing key'
+complete -c jfcrypt -n '__fish_use_subcommand' -l keyring-keygen -d 'Generate keyring signing key'
+complete -c jfcrypt -n '__fish_use_subcommand' -l generate-key -d 'Alias for keyring-keygen'
 complete -c jfcrypt -n '__fish_use_subcommand' -l import -d 'Import signing key as untrusted' -r
 complete -c jfcrypt -n '__fish_use_subcommand' -l trust-key -d 'Trust signing fingerprint'
 complete -c jfcrypt -n '__fish_use_subcommand' -l untrust-key -d 'Revoke signing trust'
@@ -1667,7 +2071,7 @@ complete -c jfcrypt -n '__fish_use_subcommand' -l man -d 'Print man page'
 complete -c jfcrypt -l base64 -s b -d 'Use base64 encoding'
 complete -c jfcrypt -l armor -s a -d 'Alias for --base64'
 complete -c jfcrypt -l signature-armor -d 'Armor signature or attached envelope'
-complete -c jfcrypt -l no-passphrase -d 'Skip passphrase on --keygen'
+complete -c jfcrypt -l no-passphrase -d 'Skip private-key encryption during key generation'
 
 # Option-with-value completions (fish treats =VALUE as arg).
 complete -c jfcrypt -l memory -d 'Argon2 memory cost' -xa 'auto 64M 256M 512M 1G 2G'
@@ -1693,7 +2097,7 @@ complete -c jfcrypt -l output -d 'Output file' -r
 complete -c jfcrypt -s o -d 'Output file' -r
 "#;
 
-const MAN_PAGE: &str = r#".TH JFCRYPT 1 "2026-12-16" "jfcrypt 1.0.0" "User Commands"
+const MAN_PAGE: &str = r#".TH JFCRYPT 1 "2026-12-22" "jfcrypt 1.0.0" "User Commands"
 .SH NAME
 jfcrypt \- streaming authenticated encryption for large files
 .SH SYNOPSIS
@@ -1712,7 +2116,12 @@ containers, explicit trust, and verified-before-plaintext restoration.
 .PP
 When a file is provided, output is auto-named by appending or stripping the
 .I .jfc
-extension. Without a file, jfcrypt reads STDIN and writes STDOUT.
+extension. Attached restores also strip .jfc.signed or .jfc.signed.asc when
+using the conventional names. Without a file, jfcrypt reads STDIN and writes
+STDOUT.
+.PP
+Value options accept both --option=VALUE and --option VALUE, including
+short forms.
 .SH COMMANDS
 .TP
 .B \-\-encrypt, \-e
@@ -1741,11 +2150,15 @@ Sign exact ciphertext FILE into FILE.sig, or FILE.asc with signature armor.
 .B \-\-sign FILE
 Create attached FILE.signed, or FILE.signed.asc with signature armor.
 .TP
-.B \-\-signing-keygen
+.BI \-\-signing-keygen " [name]"
 Generate standalone ML-DSA-87 seed-only private and SPKI public key files.
 .TP
-.B \-\-generate-key
+.B \-\-keyring-keygen
 Generate a passphrase-protected private signing key in the local keyring.
+.TP
+.B \-\-generate-key
+Alias for
+.BR \-\-keyring-keygen .
 .TP
 .B \-\-import FILE
 Import public or protected private signing material in binary DER/container form
@@ -1978,7 +2391,7 @@ Low-memory Argon2 on a small VM:
 .PP
 .RS
 .nf
-jfcrypt --memory=auto -e backup.tar
+jfcrypt -e --memory=auto backup.tar
 .fi
 .RE
 .SH ENVIRONMENT

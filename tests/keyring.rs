@@ -392,13 +392,17 @@ fn default_key_and_local_user_require_matching_private_key() {
             "data.bin.jfc",
             "--local-user",
             &pin,
-            "--signature-output=local.sig",
+            "--signature-output=local-separated.sig",
             "--jfcrypt-home=ring",
             "--pass-fd=0",
         ],
         b"keyring private passphrase\n",
     );
-    assert!(!output.status.success()); // --local-user requires its =FP form.
+    assert!(
+        output.status.success(),
+        "separated --local-user failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     let output = run_input(
         &dir,
         &[
@@ -1563,4 +1567,72 @@ fn import_keypair_accepts_valid_binary_protected_container() {
     let pin = ring.import_keypair(&public_der, &sealed).unwrap();
     assert_eq!(pin, signing_fingerprint(&public).unwrap());
     assert_eq!(ring.read_private(&pin).unwrap(), sealed);
+}
+
+#[test]
+fn attached_decrypt_auto_names_binary_and_armored_outputs() {
+    let (_tmp, dir) = temp();
+    let pin = setup_signed(&dir);
+    for armored in [false, true] {
+        let mut sign_args = vec!["--sign", "data.bin.jfc", "--signing-key=signer.key"];
+        if armored {
+            sign_args.push("-a");
+        }
+        let signed = run(&dir, &sign_args);
+        assert!(
+            signed.status.success(),
+            "attached signing failed: {}",
+            String::from_utf8_lossy(&signed.stderr)
+        );
+        let input_name = if armored {
+            "data.bin.jfc.signed.asc"
+        } else {
+            "data.bin.jfc.signed"
+        };
+        assert!(dir.join(input_name).is_file());
+        if dir.join("data.bin").exists() {
+            fs::remove_file(dir.join("data.bin")).unwrap();
+        }
+        let pin_arg = format!("--verify-key-fingerprint={pin}");
+        let output = run(
+            &dir,
+            &[
+                "-d",
+                input_name,
+                "-k=k.key",
+                "--verify-key=signer.pub",
+                &pin_arg,
+            ],
+        );
+        assert!(
+            output.status.success(),
+            "auto-named attached decrypt failed for {input_name}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            fs::read(dir.join("data.bin")).unwrap(),
+            b"keyring integration plaintext"
+        );
+    }
+}
+
+#[test]
+fn keyring_keygen_name_is_available() {
+    let (_tmp, dir) = temp();
+    let output = run_input(
+        &dir,
+        &[
+            "--keyring-keygen",
+            "-m=1M",
+            "-i=1",
+            "--pass-fd=0",
+            "--jfcrypt-home=ring",
+        ],
+        b"keyring keygen passphrase\n",
+    );
+    assert!(
+        output.status.success(),
+        "--keyring-keygen failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }

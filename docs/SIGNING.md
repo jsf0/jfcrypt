@@ -44,11 +44,13 @@ jfcrypt -e backup.tar --signing-key=signer.key \
 # Attached verification and restore authenticate the embedded signature.
 jfcrypt --verify backup.tar.jfc.signed \
   --verify-key=signer.pub --verify-key-fingerprint=FULL_128_HEX_SPKI_SHA512
-jfcrypt -d backup.tar.jfc.signed --output=backup.tar \
+jfcrypt -d backup.tar.jfc.signed \
   --verify-key=signer.pub --verify-key-fingerprint=FULL_128_HEX_SPKI_SHA512
 ```
 
-`--sign` means attached output; `--detach-sign` means detached output. During
+Conventional `.jfc.signed` and `.jfc.signed.asc` names derive the plaintext
+output name automatically; use `--output=PATH` for other names. `--sign` means
+attached output; `--detach-sign` means detached output. During
 encryption, `-a` continues to armor only the inner `.jfc` payload.
 `--signature-armor` independently controls the detached packet or attached
 envelope.
@@ -60,7 +62,8 @@ The keyring root is selected by `--jfcrypt-home`, then `JFCRYPT_HOME`, then
 independently protected private-key containers, trust records, and default-key
 metadata. Public listing, verification, public export, and sealed private
 export need no private-key passphrase. Only the selected private key is
-decrypted when an operation needs it.
+decrypted when an operation needs it. Generate a protected keyring key with
+`jfcrypt --keyring-keygen`; `--generate-key` remains an alias.
 
 Importing a key never grants trust, and there is no network key retrieval or
 trust-on-first-use.

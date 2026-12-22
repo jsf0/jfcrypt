@@ -7,7 +7,8 @@ complete -c jfcrypt -n '__fish_use_subcommand' -l verify-signature -d 'Verify si
 complete -c jfcrypt -n '__fish_use_subcommand' -l detach-sign -d 'Create detached ML-DSA signature'
 complete -c jfcrypt -n '__fish_use_subcommand' -l sign -d 'Create attached signed ciphertext'
 complete -c jfcrypt -n '__fish_use_subcommand' -l signing-keygen -d 'Generate standalone ML-DSA keypair'
-complete -c jfcrypt -n '__fish_use_subcommand' -l generate-key -d 'Generate keyring signing key'
+complete -c jfcrypt -n '__fish_use_subcommand' -l keyring-keygen -d 'Generate keyring signing key'
+complete -c jfcrypt -n '__fish_use_subcommand' -l generate-key -d 'Alias for keyring-keygen'
 complete -c jfcrypt -n '__fish_use_subcommand' -l import -d 'Import signing key as untrusted' -r
 complete -c jfcrypt -n '__fish_use_subcommand' -l trust-key -d 'Trust signing fingerprint'
 complete -c jfcrypt -n '__fish_use_subcommand' -l untrust-key -d 'Revoke signing trust'
@@ -30,7 +31,7 @@ complete -c jfcrypt -n '__fish_use_subcommand' -l man -d 'Print man page'
 complete -c jfcrypt -l base64 -s b -d 'Use base64 encoding'
 complete -c jfcrypt -l armor -s a -d 'Alias for --base64'
 complete -c jfcrypt -l signature-armor -d 'Armor signature or attached envelope'
-complete -c jfcrypt -l no-passphrase -d 'Skip passphrase on --keygen'
+complete -c jfcrypt -l no-passphrase -d 'Skip private-key encryption during key generation'
 
 # Option-with-value completions (fish treats =VALUE as arg).
 complete -c jfcrypt -l memory -d 'Argon2 memory cost' -xa 'auto 64M 256M 512M 1G 2G'

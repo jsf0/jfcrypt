@@ -447,3 +447,193 @@ fn fingerprint_pin_requires_pubkey() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("requires --pubkey"));
     assert!(!dir.join("data.txt.jfc").exists());
 }
+
+#[test]
+fn help_writes_to_stdout() {
+    let (_tmp, dir) = temp();
+    let output = jfcrypt(&dir, &["--help"]).output().unwrap();
+    assert!(output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("USAGE:"),
+        "help was not written to stdout"
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "explicit help should not write to stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn command_help_is_available() {
+    let (_tmp, dir) = temp();
+    for (args, expected) in [
+        (&["-e", "--help"][..], "jfcrypt --encrypt"),
+        (&["help", "-d"][..], "jfcrypt --decrypt"),
+    ] {
+        let output = jfcrypt(&dir, args).output().unwrap();
+        assert!(output.status.success(), "command help failed: {args:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains(expected),
+            "missing command help for {args:?}: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert!(output.stderr.is_empty());
+    }
+}
+
+#[test]
+fn separated_long_option_values_are_accepted() {
+    let (_tmp, dir) = temp();
+    std::fs::write(dir.join("data.txt"), b"separated long options\n").unwrap();
+    let output = jfcrypt(
+        &dir,
+        &[
+            "-e",
+            "--memory",
+            "1M",
+            "--iterations",
+            "1",
+            "--output",
+            "long.jfc",
+            "data.txt",
+        ],
+    )
+    .env("JFCRYPT_PASSPHRASE", PASS)
+    .output()
+    .unwrap();
+    assert!(
+        output.status.success(),
+        "separated long options failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(dir.join("long.jfc").exists());
+}
+
+#[test]
+fn separated_short_option_values_are_accepted() {
+    let (_tmp, dir) = temp();
+    std::fs::write(dir.join("data.txt"), b"separated short options\n").unwrap();
+    let output = jfcrypt(
+        &dir,
+        &["-e", "-m", "1M", "-i", "1", "-o", "short.jfc", "data.txt"],
+    )
+    .env("JFCRYPT_PASSPHRASE", PASS)
+    .output()
+    .unwrap();
+    assert!(
+        output.status.success(),
+        "separated short options failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(dir.join("short.jfc").exists());
+}
+
+#[test]
+fn missing_option_value_is_rejected() {
+    let (_tmp, dir) = temp();
+    let output = jfcrypt(&dir, &["-e", "--output"]).output().unwrap();
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("requires a value"),
+        "unexpected error: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn irrelevant_options_are_rejected() {
+    let (_tmp, dir) = temp();
+    let output = jfcrypt(
+        &dir,
+        &["--list-keys", "--jfcrypt-home=ring", "--output=ignored"],
+    )
+    .output()
+    .unwrap();
+    assert!(
+        !output.status.success(),
+        "irrelevant output option was ignored"
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("cannot be used with --list-keys"),
+        "unexpected error: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!dir.join("ignored").exists());
+}
+
+#[test]
+fn info_rejects_extra_input_files() {
+    let (_tmp, dir) = temp();
+    encrypt_with_pass(&dir, "info.txt");
+    let output = jfcrypt(&dir, &["--info", "info.txt.jfc", "missing"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "extra input file was ignored");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("at most one input file"),
+        "unexpected error: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn keygen_rejects_extra_names() {
+    let (_tmp, dir) = temp();
+    let output = jfcrypt(&dir, &["--keygen", "--no-passphrase", "one", "two"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "extra key name was ignored");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("at most one key name"),
+        "unexpected error: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!dir.join("one.key").exists());
+    assert!(!dir.join("two.key").exists());
+}
+
+#[test]
+fn list_keys_rejects_extra_operands() {
+    let (_tmp, dir) = temp();
+    let output = jfcrypt(&dir, &["--list-keys", "--jfcrypt-home=ring", "extra"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "extra operand was ignored");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("takes no positional arguments"),
+        "unexpected error: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn help_documents_cli_conventions() {
+    let (_tmp, dir) = temp();
+    let output = jfcrypt(&dir, &["--help"]).output().unwrap();
+    let help = String::from_utf8_lossy(&output.stdout);
+    assert!(help.contains("--signing-keygen [name]"));
+    assert!(help.contains("--fingerprint"));
+    assert!(help.contains("--keyring-keygen"));
+    assert!(help.contains("--option VALUE"));
+
+    let output = jfcrypt(&dir, &["--man"]).output().unwrap();
+    let man = String::from_utf8_lossy(&output.stdout);
+    assert!(man.contains("jfcrypt -e --memory=auto backup.tar"));
+    assert!(!man.contains("jfcrypt --memory=auto -e backup.tar"));
+}
+
+#[test]
+fn informational_commands_reject_extra_arguments() {
+    let (_tmp, dir) = temp();
+    for args in [
+        &["--man", "extra"][..],
+        &["--completions", "bash", "extra"][..],
+    ] {
+        let output = jfcrypt(&dir, args).output().unwrap();
+        assert!(
+            !output.status.success(),
+            "extra argument was ignored: {args:?}"
+        );
+    }
+}

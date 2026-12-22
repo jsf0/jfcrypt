@@ -1,4 +1,4 @@
-.TH JFCRYPT 1 "2026-12-16" "jfcrypt 1.0.0" "User Commands"
+.TH JFCRYPT 1 "2026-12-22" "jfcrypt 1.0.0" "User Commands"
 .SH NAME
 jfcrypt \- streaming authenticated encryption for large files
 .SH SYNOPSIS
@@ -17,7 +17,12 @@ containers, explicit trust, and verified-before-plaintext restoration.
 .PP
 When a file is provided, output is auto-named by appending or stripping the
 .I .jfc
-extension. Without a file, jfcrypt reads STDIN and writes STDOUT.
+extension. Attached restores also strip .jfc.signed or .jfc.signed.asc when
+using the conventional names. Without a file, jfcrypt reads STDIN and writes
+STDOUT.
+.PP
+Value options accept both --option=VALUE and --option VALUE, including
+short forms.
 .SH COMMANDS
 .TP
 .B \-\-encrypt, \-e
@@ -46,11 +51,15 @@ Sign exact ciphertext FILE into FILE.sig, or FILE.asc with signature armor.
 .B \-\-sign FILE
 Create attached FILE.signed, or FILE.signed.asc with signature armor.
 .TP
-.B \-\-signing-keygen
+.BI \-\-signing-keygen " [name]"
 Generate standalone ML-DSA-87 seed-only private and SPKI public key files.
 .TP
-.B \-\-generate-key
+.B \-\-keyring-keygen
 Generate a passphrase-protected private signing key in the local keyring.
+.TP
+.B \-\-generate-key
+Alias for
+.BR \-\-keyring-keygen .
 .TP
 .B \-\-import FILE
 Import public or protected private signing material in binary DER/container form
@@ -283,7 +292,7 @@ Low-memory Argon2 on a small VM:
 .PP
 .RS
 .nf
-jfcrypt --memory=auto -e backup.tar
+jfcrypt -e --memory=auto backup.tar
 .fi
 .RE
 .SH ENVIRONMENT

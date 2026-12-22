@@ -17,7 +17,8 @@ _jfcrypt() {
         '--info[Show header info]'
         '--keygen[Generate hybrid X25519+ML-KEM-768 keypair]'
         '--signing-keygen[Generate standalone ML-DSA-87 keypair]'
-        '--generate-key[Generate protected keyring signing key]'
+        '--keyring-keygen[Generate protected keyring signing key]'
+        '--generate-key[Alias for --keyring-keygen]'
         '--import[Import a signing key as untrusted]'
         '--trust-key[Trust a full signing fingerprint]'
         '--untrust-key[Revoke signing trust]'
@@ -62,7 +63,7 @@ _jfcrypt() {
         '--jfcrypt-home=[Keyring root]:directory:_files'
         '--output=[Output file]:file:_files'
         '-o=[Output file]:file:_files'
-        '--no-passphrase[Skip passphrase on --keygen]'
+        '--no-passphrase[Skip private-key encryption during key generation]'
         '--completions[Print shell completions]:shell:(bash zsh fish)'
         '--man[Print man page]'
     )
