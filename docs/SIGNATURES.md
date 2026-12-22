@@ -1,5 +1,7 @@
 # Post-quantum signatures in jfcrypt
 
+For command-line usage, see the [signing and keyring guide](SIGNING.md).
+
 ## Status
 
 **Implementation and release gates: PASS — validated jfcrypt ML-DSA-87 integration.**
