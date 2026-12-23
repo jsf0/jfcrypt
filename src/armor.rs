@@ -262,7 +262,7 @@ pub struct StreamingArmorDecoder<R: std::io::Read> {
     block: Vec<u8>,
     offset: usize,
     ended: bool,
-    short_line_seen: bool,
+    final_block_seen: bool,
 }
 
 impl<R: std::io::Read> StreamingArmorDecoder<R> {
@@ -280,7 +280,7 @@ impl<R: std::io::Read> StreamingArmorDecoder<R> {
             block: Vec::new(),
             offset: 0,
             ended: false,
-            short_line_seen: false,
+            final_block_seen: false,
         })
     }
 
@@ -302,15 +302,17 @@ impl<R: std::io::Read> StreamingArmorDecoder<R> {
             self.ended = true;
             return Ok(0);
         }
-        if self.short_line_seen {
-            return Err(std::io::Error::other("non-final short armor line"));
+        if self.final_block_seen {
+            return Err(std::io::Error::other(
+                "non-final padded or short armor line",
+            ));
         }
         if !line.ends_with(b"\n") || line.len() < 2 || line.len() > ARMOR_LINE_WIDTH + 1 {
             return Err(std::io::Error::other("invalid streaming armor line"));
         }
         let encoded = &line[..line.len() - 1];
-        if encoded.len() < ARMOR_LINE_WIDTH {
-            self.short_line_seen = true;
+        if encoded.len() < ARMOR_LINE_WIDTH || encoded.contains(&b'=') {
+            self.final_block_seen = true;
         }
         self.block = B64.decode(encoded).map_err(std::io::Error::other)?;
         if B64.encode(&self.block).as_bytes() != encoded {

@@ -1,3 +1,5 @@
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine;
 use jfcrypt::armor::{
     armor_decode, armor_encode, ArmorType, StreamingArmorDecoder, StreamingArmorWriter,
 };
@@ -95,4 +97,47 @@ fn streaming_armor_rejects_every_truncation_and_noncanonical_forms() {
     .unwrap()
     .read_to_end(&mut output)
     .is_err());
+}
+
+#[test]
+fn streaming_armor_rejects_padded_nonfinal_full_width_block() {
+    let payload = (0..200)
+        .map(|index| (index % 251) as u8)
+        .collect::<Vec<u8>>();
+    let mut canonical = Vec::new();
+    {
+        let mut writer =
+            StreamingArmorWriter::new(&mut canonical, ArmorType::SignedCiphertext).unwrap();
+        std::io::Write::write_all(&mut writer, &payload).unwrap();
+        writer.finish().unwrap();
+    }
+
+    // A 47-byte block has a canonical 64-column padded base64 encoding.
+    // Re-encoding the remaining bytes separately preserves the payload but
+    // makes the first padded block nonfinal.
+    let first = B64.encode(&payload[..47]);
+    assert_eq!(first.len(), 64);
+    assert!(first.ends_with('='));
+    let second = B64.encode(&payload[47..]);
+    let mut noncanonical = String::from("-----BEGIN JFCRYPT SIGNED CIPHERTEXT-----\n");
+    noncanonical.push_str(&first);
+    noncanonical.push('\n');
+    for chunk in second.as_bytes().chunks(64) {
+        noncanonical.push_str(std::str::from_utf8(chunk).unwrap());
+        noncanonical.push('\n');
+    }
+    noncanonical.push_str("-----END JFCRYPT SIGNED CIPHERTEXT-----\n");
+    assert_ne!(noncanonical.as_bytes(), canonical.as_slice());
+
+    let mut output = Vec::new();
+    let result = StreamingArmorDecoder::new(
+        std::io::Cursor::new(noncanonical.as_bytes()),
+        ArmorType::SignedCiphertext,
+    )
+    .unwrap()
+    .read_to_end(&mut output);
+    assert!(
+        result.is_err(),
+        "padded nonfinal block must be rejected, decoded={output:?}"
+    );
 }

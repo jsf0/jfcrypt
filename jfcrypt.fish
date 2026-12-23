@@ -71,6 +71,7 @@ complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand decrypt" -l verify-key -
 complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand decrypt" -l verify-key-fingerprint -r
 complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand decrypt" -l jfcrypt-home -r
 complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand decrypt" -l require-signature
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand decrypt" -l allow-unsigned -d 'Allow legacy AEAD-only operation; no creator signature is checked'
 complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand decrypt" -s h -l help -d 'Print help'
 complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand verify" -l privkey -r
 complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand verify" -s k -l keyfile -r
@@ -83,6 +84,7 @@ complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand verify" -l jfcrypt-home 
 complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand verify" -l require-signature
 complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand verify" -l aead
 complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand verify" -l signature
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand verify" -l allow-unsigned -d 'Allow legacy AEAD-only operation; no creator signature is checked'
 complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand verify" -s h -l help -d 'Print help'
 complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand sign" -l signing-key -r
 complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand sign" -s u -l local-user -r

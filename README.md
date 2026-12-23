@@ -117,6 +117,7 @@ For the complete command and option reference, run `jfcrypt --help` or
 | `--pass-fd=N`, `--passphrase-fd=N` | Read a passphrase from file descriptor `N` |
 | `--pubkey-fingerprint=FP` | Require the X-Wing public key to match `FP` |
 | `--require-signature`, `--signature=PATH` | Require a detached signature during file decryption |
+| `--allow-unsigned` | Explicitly permit legacy AEAD-only decrypt/verify; output is labelled that no creator signature was checked |
 
 ## Signatures and keyring
 
@@ -135,7 +136,14 @@ jfcrypt verify backup.tar.jfc.sig backup.tar.jfc \
 ```
 
 Offline verification requires both the public key and its full fingerprint.
-Importing a key into the local keyring does not grant trust. See the
+Importing a key into the local keyring does not grant trust.
+
+Attached and keyring-based restores require creator signatures by default.
+Stripped envelopes and unsigned files named `.signed` or `.signed.asc` fail
+before plaintext output. For an intentional legacy AEAD-only restore or
+verification, pass `--allow-unsigned`; successful output is labelled
+`AEAD only; no creator signature checked`. The flag does not bypass attached
+or explicitly requested detached signature verification. See the
 [signing and keyring guide](docs/SIGNING.md) for attached signatures, bound
 restore, trust management, and keyring commands.
 

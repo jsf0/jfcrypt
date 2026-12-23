@@ -2,6 +2,7 @@
 
 use std::io::{Cursor, Read, Write};
 
+use jfcrypt::crypto::{FIRST_PT_MAX, HEADER_LEN, MIDDLE_PT_MAX, TAG_SIZE, WIRE_FIRST_MAX};
 use jfcrypt::{
     decrypt, encrypt, generate_key_pair, key_from_keyfile, key_from_passphrase, key_from_raw_bytes,
     key_from_xwing_private_key, key_from_xwing_public_key, parse_header, write_header,
@@ -170,13 +171,13 @@ fn large_file() {
 fn exact_segment_multiple_round_trip() {
     // Exercise plaintext sizes that land exactly on segment boundaries —
     // the anti-truncation marker (final empty last-segment) must work.
-    // FIRST_PT_MAX = SEGMENT_SIZE - HEADER_LEN = 1048576 - 40 = 1048536
-    // MIDDLE_PT_MAX = SEGMENT_SIZE - TAG_SIZE = 1048576 - 16 = 1048560
+    // FIRST_PT_MAX excludes the stream header and authentication tag;
+    // WIRE_FIRST_MAX is the corresponding first segment size on the wire.
     let k = rand_key();
     for &sz in &[
-        1048536usize,          // exactly first segment
-        1048536 + 1048560,     // first + one middle
-        1048536 + 2 * 1048560, // first + two middles
+        FIRST_PT_MAX,                     // exactly first plaintext segment
+        FIRST_PT_MAX + MIDDLE_PT_MAX,     // first + one middle
+        FIRST_PT_MAX + 2 * MIDDLE_PT_MAX, // first + two middles
     ] {
         let mut pt = vec![0u8; sz];
         use rand::RngCore;
@@ -184,13 +185,21 @@ fn exact_segment_multiple_round_trip() {
         let mut ks = key_from_raw_bytes(k);
         let mut ct = Vec::new();
         encrypt(&mut ct, Cursor::new(&pt), &mut ks, None).unwrap();
+        if sz == FIRST_PT_MAX {
+            let header_end = ct.iter().position(|&b| b == b'\n').unwrap() + 1;
+            assert_eq!(
+                ct.len() - header_end,
+                HEADER_LEN + WIRE_FIRST_MAX + TAG_SIZE,
+                "exact first plaintext maximum must emit one full wire segment and a final tag"
+            );
+        }
         let mut ks2 = key_from_raw_bytes(k);
         let mut out = Vec::new();
         decrypt(&mut out, Cursor::new(&ct), &mut ks2).unwrap();
         assert_eq!(out.len(), pt.len(), "size {} round-trip length", sz);
         assert_eq!(out, pt, "size {} round-trip content", sz);
         // Truncating the final (empty) last-segment must cause decryption to fail.
-        let truncated = &ct[..ct.len() - 16];
+        let truncated = &ct[..ct.len() - TAG_SIZE];
         let mut ks3 = key_from_raw_bytes(k);
         let mut bad = Vec::new();
         let res = decrypt(&mut bad, Cursor::new(truncated), &mut ks3);
@@ -318,6 +327,74 @@ fn stream_encryptor_dropped_mid_buffer_does_not_authenticate() {
     assert!(
         decrypt(&mut out, Cursor::new(&ct), &mut ks2).is_err(),
         "abandoned raw stream must not decrypt"
+    );
+}
+
+/// Captures each full encrypted segment and fails the first capture. Later
+/// writes are allowed to succeed so a retry can expose nonce reuse.
+struct CaptureThenFailWriter {
+    captured: std::rc::Rc<std::cell::RefCell<Vec<Vec<u8>>>>,
+}
+
+impl Write for CaptureThenFailWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if buf.len() == WIRE_FIRST_MAX {
+            let mut captured = self.captured.borrow_mut();
+            captured.push(buf.to_vec());
+            if captured.len() == 1 {
+                return Err(std::io::Error::other("simulated capture-then-fail writer"));
+            }
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn failed_stream_write_is_sticky_and_retry_cannot_reuse_nonce() {
+    let k = rand_key();
+    let captured = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let writer = CaptureThenFailWriter {
+        captured: captured.clone(),
+    };
+    let mut stream = jfcrypt::crypto::StreamEncryptor::new(writer, &k).unwrap();
+    let first = vec![0x11; FIRST_PT_MAX + 1];
+    let retry = vec![0x22; FIRST_PT_MAX + 1];
+
+    let first_error = stream.write_all(&first).unwrap_err();
+    assert!(first_error
+        .to_string()
+        .contains("simulated capture-then-fail writer"));
+
+    // The first write captured a full segment before failing. Retrying with
+    // different plaintext must not emit another segment with that nonce.
+    let write_result = stream.write_all(&retry);
+    let flush_result = stream.flush();
+    let finish_result = stream.finish();
+    assert!(
+        write_result.is_err() && flush_result.is_err() && finish_result.is_err(),
+        "later operations must return the sticky error: write_ok={}, flush_ok={}, finish_ok={}",
+        write_result.is_ok(),
+        flush_result.is_ok(),
+        finish_result.is_ok()
+    );
+    for error in [
+        write_result.err().unwrap().to_string(),
+        flush_result.err().unwrap().to_string(),
+        finish_result.err().unwrap().to_string(),
+    ] {
+        assert!(
+            error.contains("simulated capture-then-fail writer"),
+            "{error}"
+        );
+    }
+    assert_eq!(
+        captured.borrow().len(),
+        1,
+        "a retry after failure must not capture another full segment"
     );
 }
 
@@ -456,12 +533,10 @@ fn base64_decryption_with_crlf_line_endings() {
 #[test]
 fn mid_segment_bit_flip_rejected() {
     // Build a 3-segment ciphertext, flip a bit in segment 1 (the middle),
-    // and confirm decryption fails.
-    // FIRST_PT_MAX = 1048536, MIDDLE_PT_MAX = 1048560. Three full segments =
-    // FIRST_PT_MAX + 2 * MIDDLE_PT_MAX plaintext -> exactly three segments +
-    // an empty last-segment marker. Add a bit to force 3 full + 1 partial.
+    // and confirm decryption fails. Three full segments plus a partial tail
+    // exercise the first-plaintext and middle-plaintext boundaries.
     let k = rand_key();
-    let sz = 1048536 + 2 * 1048560 + 128;
+    let sz = FIRST_PT_MAX + 2 * MIDDLE_PT_MAX + 128;
     let mut pt = vec![0u8; sz];
     use rand::RngCore;
     rand::thread_rng().fill_bytes(&mut pt);
@@ -474,8 +549,8 @@ fn mid_segment_bit_flip_rejected() {
     // 1 (hdr_len byte) + 32 (salt) + 7 (nonce_prefix) + FIRST_PT_MAX + TAG.
     // Easier: find the JSON header newline, then pick a byte deep inside.
     let nl = ct.iter().position(|&b| b == b'\n').unwrap();
-    // Offset well into segment 1: header(40) + first_seg(1048536 + 16) + 1000.
-    let flip_at = nl + 1 + 40 + 1048536 + 16 + 1000;
+    // Offset well into segment 1: stream header + first wire segment + 1000.
+    let flip_at = nl + 1 + HEADER_LEN + WIRE_FIRST_MAX + 1000;
     assert!(flip_at < ct.len(), "flip offset must be inside ciphertext");
     ct[flip_at] ^= 0x01;
 

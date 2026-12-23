@@ -36,9 +36,13 @@
 //!   open's Tink header, so mixed content cannot pass without knowing
 //!   the main key.
 
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::read::DecoderReader;
+use std::cell::Cell;
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
+use std::rc::Rc;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::crypto::{
@@ -172,6 +176,49 @@ pub struct VerifyReport {
     pub ciphertext_bytes: u64,
 }
 
+/// The base64 decoder used by `decrypt` requires newlines to be removed
+/// before decoding. Keep the same streaming behavior for measured verification.
+struct NewlineTrimming<R: Read> {
+    r: R,
+}
+
+impl<R: Read> Read for NewlineTrimming<R> {
+    fn read(&mut self, p: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            let n = self.r.read(p)?;
+            if n == 0 {
+                return Ok(0);
+            }
+            let mut w = 0;
+            for i in 0..n {
+                let b = p[i];
+                if b != b'\n' && b != b'\r' {
+                    p[w] = b;
+                    w += 1;
+                }
+            }
+            if w > 0 {
+                return Ok(w);
+            }
+        }
+    }
+}
+
+/// Count decoded bytes consumed by the serial decryptor. The Tink header is
+/// included while reading and is removed when constructing the report.
+struct CountingReader<R: Read> {
+    inner: R,
+    total: Rc<Cell<u64>>,
+}
+
+impl<R: Read> Read for CountingReader<R> {
+    fn read(&mut self, p: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(p)?;
+        self.total.set(self.total.get() + n as u64);
+        Ok(n)
+    }
+}
+
 /// Verify a whole jfcrypt file without producing plaintext.
 ///
 /// Reads and validates the JSON header, recovers the main key via
@@ -186,18 +233,25 @@ pub fn verify_file(path: &Path, key: &mut KeySource) -> Result<VerifyReport> {
     let header = parse_header(&mut br)?;
 
     if header.effective_format() != Format::Binary {
-        // Base64: re-open and run the streaming decryptor into a sink.
-        // `decrypt` re-parses the header itself.
-        let f2 = File::open(path)
-            .map_err(|e| Error::decrypt_failed(format!("failed to open file: {}", e)))?;
-        crate::decrypt::decrypt(
-            std::io::sink(),
-            BufReader::with_capacity(1024 * 1024, f2),
-            key,
-        )?;
+        // Base64: run the same streaming decryptor into a sink while counting
+        // the decoded bytes it consumes, so the report is not a false zero.
+        let main_key = key.decrypt_key(&header.kdf)?;
+        let trim = NewlineTrimming { r: br };
+        let b64 = DecoderReader::new(trim, &B64);
+        let total = Rc::new(Cell::new(0u64));
+        let counted = CountingReader {
+            inner: b64,
+            total: Rc::clone(&total),
+        };
+        let mut decryptor = crate::crypto::StreamDecryptor::new(counted, &main_key)?;
+        std::io::copy(&mut decryptor, &mut std::io::sink()).map_err(Error::from_io)?;
+        let ciphertext_bytes = total.get().checked_sub(HEADER_LEN as u64).ok_or_else(|| {
+            Error::decrypt_failed("decoded stream is shorter than the Tink header")
+        })?;
+        let segments = segment_count(ciphertext_bytes)?;
         return Ok(VerifyReport {
-            segments: 0,
-            ciphertext_bytes: 0,
+            segments,
+            ciphertext_bytes,
         });
     }
 

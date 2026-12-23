@@ -201,9 +201,27 @@ pub fn validate_protected_private_key(data: &[u8]) -> Result<()> {
     }
 
     let payload = &data[cursor.position() as usize..];
+    let base64_stream_len = 4 * STREAM_LEN.div_ceil(3);
     let wire = match header.effective_format() {
-        Format::Binary => payload.to_vec(),
+        Format::Binary => {
+            if payload.len() != STREAM_LEN {
+                return Err(Error::invalid_private_key(format!(
+                    "protected private key stream must be {STREAM_LEN} bytes, got {}",
+                    payload.len()
+                )));
+            }
+            payload.to_vec()
+        }
         Format::Base64 => {
+            let compact_len = payload
+                .iter()
+                .filter(|byte| **byte != b'\r' && **byte != b'\n')
+                .count();
+            if compact_len != base64_stream_len {
+                return Err(Error::invalid_private_key(format!(
+                    "protected private key stream must be {STREAM_LEN} bytes; base64 payload has {compact_len} non-newline bytes, expected {base64_stream_len}"
+                )));
+            }
             let compact: Vec<u8> = payload
                 .iter()
                 .filter(|byte| **byte != b'\r' && **byte != b'\n')
@@ -508,5 +526,57 @@ mod tests {
         let before_success = private_scratch_wipe_count();
         assert!(decode_private_key_owned(der).is_ok());
         assert_eq!(private_scratch_wipe_count(), before_success + 1);
+    }
+
+    fn protected_key(format: Format) -> Vec<u8> {
+        let header = crate::Header {
+            version: crate::VERSION.to_string(),
+            algorithm: crate::ALGORITHM_AES256_GCM_HKDF.to_string(),
+            format: Some(format),
+            kdf: crate::KdfParams {
+                algorithm: KDF_ARGON2ID.to_string(),
+                salt: B64.encode([0u8; SALT_LEN]),
+                time: 1,
+                memory: 1024,
+                threads: 1,
+                keylen: 32,
+                ..Default::default()
+            },
+        };
+        let mut data = Vec::new();
+        crate::write_header(&mut data, &header).unwrap();
+
+        let stream_len = HEADER_LEN + PKCS8_SEED_DER_LEN + TAG_SIZE;
+        let mut payload = vec![0u8; stream_len];
+        payload[0] = HEADER_LEN as u8;
+        match format {
+            Format::Binary => data.extend_from_slice(&payload),
+            Format::Base64 => data.extend_from_slice(B64.encode(payload).as_bytes()),
+        }
+        data
+    }
+
+    #[test]
+    fn protected_private_key_checks_payload_length_before_decoding_or_copying() {
+        let stream_len = HEADER_LEN + PKCS8_SEED_DER_LEN + TAG_SIZE;
+        let length_error = format!("protected private key stream must be {stream_len} bytes");
+
+        let mut binary = protected_key(Format::Binary);
+        binary.extend_from_slice(&vec![0u8; 1024 * 1024]);
+        let error = validate_protected_private_key(&binary).unwrap_err();
+        assert!(
+            error.to_string().contains(&length_error),
+            "unexpected binary payload error: {error}"
+        );
+
+        let base64 = protected_key(Format::Base64);
+        let header_len = base64.iter().position(|byte| *byte == b'\n').unwrap() + 1;
+        let mut malformed_base64 = base64[..header_len].to_vec();
+        malformed_base64.extend_from_slice(&[b'!'; 152]);
+        let error = validate_protected_private_key(&malformed_base64).unwrap_err();
+        assert!(
+            error.to_string().contains(&length_error),
+            "base64 length was not checked before decoding: {error}"
+        );
     }
 }

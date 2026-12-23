@@ -72,6 +72,11 @@
   successfully first (and do not replace the file between passes).
 - AES-256-GCM is not key-committing (a theoretical concern in raw-key mode with
   adversarial ciphertexts).
+- For AEAD-only artifacts, the JSON header and binary/base64 representation are
+  not covered by GCM associated data. KDF-inappropriate fields are rejected, but
+  representation changes such as re-encoding the same payload remain possible;
+  use bound signatures when exact artifact bytes or creator authenticity are
+  required.
 - There is no automatic X-Wing encryption-key rotation mechanism; generate new
   encryption keys and re-encrypt if a KEM key is compromised. ML-DSA trust can
   be revoked explicitly with `untrust-key`.

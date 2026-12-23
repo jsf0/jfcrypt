@@ -1387,6 +1387,75 @@ fn default_key_state(dir: &Path) -> Option<String> {
 }
 
 #[test]
+fn deleting_guards_and_replacing_database_does_not_restore_revoked_trust() {
+    for attack in ["missing", "empty", "valid-incomplete"] {
+        let (_tmp, dir) = temp();
+        let pin = setup_signed(&dir);
+        let root = dir.join("ring");
+        create_legacy_directories(&root);
+        write_legacy_public(&root, &pin, &fs::read(dir.join("signer.pub")).unwrap());
+        write_legacy_trust(&root, &pin, b"trusted\n");
+        assert!(verify_with_keyring(&dir).status.success());
+        assert!(kr(&dir, &["untrust-key", &pin]).status.success());
+        assert!(!verify_with_keyring(&dir).status.success());
+
+        let database = root.join("keyring.sqlite");
+        let replacement = if attack == "valid-incomplete" {
+            let connection = keyring_db(&dir);
+            connection
+                .execute("DELETE FROM trust WHERE fingerprint = ?1", (&pin,))
+                .unwrap();
+            connection
+                .execute(
+                    "UPDATE metadata SET value = '0' WHERE key = 'legacy-migrated'",
+                    (),
+                )
+                .unwrap();
+            drop(connection);
+            Some(fs::read(&database).unwrap())
+        } else {
+            None
+        };
+        fs::remove_file(&database).unwrap();
+        fs::remove_file(root.join("migration-complete")).unwrap();
+        match attack {
+            "missing" => {}
+            "empty" => fs::write(&database, b"").unwrap(),
+            "valid-incomplete" => fs::write(&database, replacement.unwrap()).unwrap(),
+            _ => unreachable!(),
+        }
+        #[cfg(unix)]
+        if attack != "missing" {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&database, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        let output = verify_with_keyring(&dir);
+        assert!(
+            !output.status.success(),
+            "{attack}: revoked trust was restored: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains("refusing automatic legacy re-migration"),
+            "{attack}: unexpected error: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("sqlite-keyring-migration-v1"),
+            "{attack}: recovery guidance is missing: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if attack == "missing" {
+            assert!(!database.exists(), "{attack}");
+        } else {
+            assert_ne!(trust_state(&dir, &pin), Some(1), "{attack}");
+        }
+    }
+}
+
+#[test]
 fn completed_migration_never_reimports_revoked_trust_from_replacement_databases() {
     for replacement in ["empty", "valid-incomplete"] {
         let (_tmp, dir) = temp();
@@ -1431,6 +1500,71 @@ fn completed_migration_never_reimports_revoked_trust_from_replacement_databases(
             String::from_utf8_lossy(&output.stderr)
         );
         assert_ne!(trust_state(&dir, &pin), Some(1), "{replacement}");
+    }
+}
+
+#[test]
+fn deleting_guards_and_replacing_database_does_not_revive_private_or_default_state() {
+    for attack in ["missing", "empty", "valid-incomplete"] {
+        let (_tmp, dir) = temp();
+        let (pin, passphrase) = setup_legacy_private(&dir);
+        assert!(kr(&dir, &["list-keys"]).status.success());
+        assert!(kr(&dir, &["delete-key", "--secret", &pin]).status.success());
+        assert!(kr(&dir, &["clear-default-key"]).status.success());
+        let missing_name = format!("missing-{attack}.sig");
+        assert!(!default_sign(&dir, &missing_name, &passphrase)
+            .status
+            .success());
+        assert!(!dir.join(missing_name).exists());
+
+        let database = dir.join("ring/keyring.sqlite");
+        let replacement = if attack == "valid-incomplete" {
+            let connection = keyring_db(&dir);
+            connection
+                .execute(
+                    "UPDATE metadata SET value = '0' WHERE key = 'legacy-migrated'",
+                    (),
+                )
+                .unwrap();
+            drop(connection);
+            Some(fs::read(&database).unwrap())
+        } else {
+            None
+        };
+        fs::remove_file(&database).unwrap();
+        fs::remove_file(dir.join("ring/migration-complete")).unwrap();
+        match attack {
+            "missing" => {}
+            "empty" => fs::write(&database, b"").unwrap(),
+            "valid-incomplete" => fs::write(&database, replacement.unwrap()).unwrap(),
+            _ => unreachable!(),
+        }
+        #[cfg(unix)]
+        if attack != "missing" {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&database, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        let revived_name = format!("revived-{attack}.sig");
+        let revived = default_sign(&dir, &revived_name, &passphrase);
+        assert!(
+            !revived.status.success(),
+            "{attack}: deleted private/default state was restored: {}",
+            String::from_utf8_lossy(&revived.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&revived.stderr)
+                .contains("refusing automatic legacy re-migration"),
+            "{attack}: unexpected error: {}",
+            String::from_utf8_lossy(&revived.stderr)
+        );
+        assert!(!dir.join(revived_name).exists(), "{attack}");
+        if attack == "missing" {
+            assert!(!database.exists(), "{attack}");
+        } else {
+            assert!(private_blob(&dir, &pin).is_none(), "{attack}");
+            assert_eq!(default_key_state(&dir), None, "{attack}");
+        }
     }
 }
 

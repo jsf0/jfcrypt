@@ -90,16 +90,39 @@ pub(crate) fn read_capped_regular_file(
     path: &str,
     cap: usize,
 ) -> Result<Zeroizing<Vec<u8>>, Box<dyn std::error::Error>> {
-    let metadata =
+    // Reject links and special files before opening them; in particular, a
+    // FIFO must not be able to block path-based key loading.
+    let path_metadata =
         fs::symlink_metadata(path).map_err(|error| format!("failed to inspect {path}: {error}"))?;
-    if !metadata.file_type().is_file() {
+    if path_metadata.file_type().is_symlink() || !path_metadata.is_file() {
+        return Err(format!("{path} must be a regular, non-symlink file").into());
+    }
+
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Close the check/open race for links and special files. These flags
+        // have no effect on ordinary regular files.
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options
+        .open(path)
+        .map_err(|error| format!("failed to open {path}: {error}"))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("failed to inspect {path}: {error}"))?;
+    if !metadata.is_file() {
         return Err(format!("{path} must be a regular, non-symlink file").into());
     }
     if metadata.len() > cap as u64 {
         return Err(format!("{path} exceeds the {cap}-byte cap").into());
     }
-    let file = fs::File::open(path).map_err(|error| format!("failed to open {path}: {error}"))?;
-    let mut limited = Read::take(file, (cap + 1) as u64);
+
+    // The extra byte makes overflow explicit even if the file grows after
+    // the descriptor metadata check.
+    let mut limited = Read::take(file, cap as u64 + 1);
     let mut data = Zeroizing::new(Vec::with_capacity(metadata.len() as usize));
     limited.read_to_end(&mut data)?;
     if data.len() > cap {
@@ -146,6 +169,8 @@ pub(crate) fn load_signing_private_key(
     path: &str,
     passphrase_fd: Option<i32>,
 ) -> Result<MlDsaSigningKey, Box<dyn std::error::Error>> {
+    #[cfg(unix)]
+    super::warn_if_permissive_privkey(path);
     load_signing_private_bytes(
         read_capped_regular_file(path, PRIVATE_KEY_FILE_CAP)?,
         passphrase_fd,

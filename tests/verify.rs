@@ -229,6 +229,13 @@ fn verify_base64_file_uses_serial_fallback() {
         "base64 verify failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+    let mut key_source = jfcrypt::KeySource::from_keyfile(&key).unwrap();
+    let report = jfcrypt::verify_file(&dir.join("b.txt.jfc"), &mut key_source).unwrap();
+    assert_eq!(report.segments, 1);
+    assert_eq!(
+        report.ciphertext_bytes,
+        b"base64 verify me".len() as u64 + TAG_SIZE as u64
+    );
     flip_byte(
         &dir.join("b.txt.jfc"),
         std::fs::metadata(dir.join("b.txt.jfc")).unwrap().len() as usize / 2,

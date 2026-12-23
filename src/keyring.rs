@@ -3,6 +3,12 @@
 //! SQLite stores public keys, trust/default metadata, and independently sealed
 //! private-key containers. Private plaintext is never written to SQLite or its
 //! journals. Public metadata operations do not require a private-key passphrase.
+//!
+//! The durable migration sentinel is deliberately separate from `migration-complete`:
+//! deleting the database and the legacy sentinel must not authorize another import.
+//! To intentionally start over, an operator must remove `keyring.sqlite`,
+//! `migration-complete`, the durable sentinel, and retained legacy state; otherwise
+//! ambiguous state fails closed.
 
 use crate::errors::{Error, Result};
 use crate::signing::{
@@ -22,6 +28,8 @@ const DATABASE_CAP: u64 = 64 * 1024 * 1024;
 const DATABASE_NAME: &str = "keyring.sqlite";
 const MIGRATION_SENTINEL_NAME: &str = "migration-complete";
 const MIGRATION_SENTINEL_CONTENT: &[u8] = b"jfcrypt-sqlite-keyring-v1\n";
+const DURABLE_MIGRATION_SENTINEL_NAME: &str = "sqlite-keyring-migration-v1";
+const DURABLE_MIGRATION_SENTINEL_CONTENT: &[u8] = b"jfcrypt-sqlite-keyring-durable-v1\n";
 static SENTINEL_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,12 +67,21 @@ impl Keyring {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
             Err(error) => return Err(error.into()),
         };
+        let durable_sentinel = self.root.join(DURABLE_MIGRATION_SENTINEL_NAME);
+        let durable_migration_completed = match fs::symlink_metadata(&durable_sentinel) {
+            Ok(_) => {
+                validate_durable_migration_sentinel(&durable_sentinel)?;
+                true
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error.into()),
+        };
         if let Err(error) = fs::symlink_metadata(&database_path) {
             if error.kind() == std::io::ErrorKind::NotFound {
-                if migration_completed {
-                    return Err(Error::invalid_keyring(
-                        "SQLite keyring is missing; refusing automatic legacy re-migration",
-                    ));
+                if migration_completed || durable_migration_completed {
+                    return Err(Error::invalid_keyring(format!(
+                        "SQLite keyring is missing; refusing automatic legacy re-migration; restore the original database or explicitly remove {DURABLE_MIGRATION_SENTINEL_NAME}, migration-complete, the database, and retained legacy state to start over"
+                    )));
                 }
             } else {
                 return Err(error.into());
@@ -127,7 +144,7 @@ impl Keyring {
                 "unsupported SQLite keyring schema version: {schema_version}"
             )));
         }
-        if migration_completed {
+        if durable_migration_completed || migration_completed {
             let migrated = connection
                 .query_row(
                     "SELECT value FROM metadata WHERE key = 'legacy-migrated'",
@@ -136,14 +153,18 @@ impl Keyring {
                 )
                 .map_err(database_error)?;
             if migrated != "1" {
-                return Err(Error::invalid_keyring(
-                    "completed SQLite keyring has invalid migration state; refusing automatic legacy re-migration",
-                ));
+                return Err(Error::invalid_keyring(format!(
+                    "completed SQLite keyring has invalid migration state; refusing automatic legacy re-migration; restore a matching database or explicitly remove {DURABLE_MIGRATION_SENTINEL_NAME}, migration-complete, the database, and retained legacy state to start over"
+                )));
+            }
+            if !migration_completed {
+                ensure_migration_sentinel(&self.root)?;
             }
         } else {
             migrate_legacy(&self.root, &mut connection)?;
             ensure_migration_sentinel(&self.root)?;
         }
+        ensure_durable_migration_sentinel(&self.root)?;
         Ok(connection)
     }
 
@@ -706,9 +727,9 @@ fn read_legacy_regular(path: &Path, cap: usize, sensitive: bool) -> Result<Vec<u
     Ok(data)
 }
 
-fn validate_migration_sentinel(path: &Path) -> Result<()> {
+fn validate_sentinel(path: &Path, expected: &[u8]) -> Result<()> {
     let contents = read_legacy_regular(path, 64, true)?;
-    if contents != MIGRATION_SENTINEL_CONTENT {
+    if contents.as_slice() != expected {
         return Err(Error::invalid_keyring(format!(
             "{} is not an exact SQLite migration sentinel",
             path.display()
@@ -717,16 +738,35 @@ fn validate_migration_sentinel(path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn validate_migration_sentinel(path: &Path) -> Result<()> {
+    validate_sentinel(path, MIGRATION_SENTINEL_CONTENT)
+}
+
+fn validate_durable_migration_sentinel(path: &Path) -> Result<()> {
+    validate_sentinel(path, DURABLE_MIGRATION_SENTINEL_CONTENT)
+}
+
 fn ensure_migration_sentinel(root: &Path) -> Result<()> {
-    let target = root.join(MIGRATION_SENTINEL_NAME);
-    if fs::symlink_metadata(&target).is_ok() {
-        return validate_migration_sentinel(&target);
+    ensure_sentinel_file(
+        &root.join(MIGRATION_SENTINEL_NAME),
+        MIGRATION_SENTINEL_CONTENT,
+    )
+}
+
+fn ensure_durable_migration_sentinel(root: &Path) -> Result<()> {
+    ensure_sentinel_file(
+        &root.join(DURABLE_MIGRATION_SENTINEL_NAME),
+        DURABLE_MIGRATION_SENTINEL_CONTENT,
+    )
+}
+
+fn ensure_sentinel_file(target: &Path, contents: &[u8]) -> Result<()> {
+    if fs::symlink_metadata(target).is_ok() {
+        return validate_sentinel(target, contents);
     }
     let counter = SENTINEL_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let temporary = target.with_file_name(format!(
-        ".{MIGRATION_SENTINEL_NAME}.tmp.{}.{counter}",
-        std::process::id()
-    ));
+    let name = target.file_name().unwrap_or_default().to_string_lossy();
+    let temporary = target.with_file_name(format!(".{name}.tmp.{}.{counter}", std::process::id()));
     let creation = {
         #[cfg(unix)]
         {
@@ -748,15 +788,15 @@ fn ensure_migration_sentinel(root: &Path) -> Result<()> {
     let mut file = match creation {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            if fs::symlink_metadata(&target).is_ok() {
-                return validate_migration_sentinel(&target);
+            if fs::symlink_metadata(target).is_ok() {
+                return validate_sentinel(target, contents);
             }
             return Err(error.into());
         }
         Err(error) => return Err(error.into()),
     };
     let written = (|| {
-        std::io::Write::write_all(&mut file, MIGRATION_SENTINEL_CONTENT)?;
+        std::io::Write::write_all(&mut file, contents)?;
         std::io::Write::flush(&mut file)?;
         file.sync_all()?;
         Ok(())
@@ -766,15 +806,15 @@ fn ensure_migration_sentinel(root: &Path) -> Result<()> {
         let _ = fs::remove_file(&temporary);
         return Err(error);
     }
-    match fs::hard_link(&temporary, &target) {
+    match fs::hard_link(&temporary, target) {
         Ok(()) => {
             fs::remove_file(&temporary)?;
-            validate_migration_sentinel(&target)
+            validate_sentinel(target, contents)
         }
         Err(error) => {
             let _ = fs::remove_file(&temporary);
             if error.kind() == std::io::ErrorKind::AlreadyExists {
-                validate_migration_sentinel(&target)
+                validate_sentinel(target, contents)
             } else {
                 Err(error.into())
             }

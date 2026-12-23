@@ -28,12 +28,13 @@ forms.
 Encrypt a file or STDIN.
 .TP
 .B decrypt
-Decrypt a file or STDIN; attached containers are signature-verified.
+Decrypt a file or STDIN; attached and keyring-based restores require creator
+signatures by default.
 .TP
 .B verify
-Verify attached, detached, or legacy AEAD input. With two paths, verify a
-detached SIGNATURE against DATA. Detached signatures are never discovered
-from sibling filenames.
+Verify attached, detached, or legacy AEAD input. Keyring-based verification
+requires a signature by default. With two paths, verify a detached SIGNATURE
+against DATA. Detached signatures are never discovered from sibling filenames.
 .RS
 .TP
 .B \-\-aead
@@ -137,6 +138,13 @@ Attached envelope destination during encryption.
 Require bound detached verification during file decryption. No plaintext is
 created before the first signature check, and consumed ciphertext is verified
 again after AEAD authentication.
+.TP
+.B --allow-unsigned
+Explicitly permit legacy AEAD-only decryption or verification. Keyring-based
+and attached workflows otherwise require signatures by default. Successful
+AEAD-only output is labelled "AEAD only; no creator signature checked".
+This option does not disable attached or explicitly requested detached
+signature verification.
 .TP
 .BI \-\-signature= PATH
 Detached signature used with --require-signature during decryption. Never
@@ -315,16 +323,24 @@ when an operation needs that private key.
 Legacy file-keyring sources. Their contents are imported into SQLite in one
 transaction on first use and left unchanged; SQLite is authoritative afterward.
 Protected private containers are structurally validated before migration
-commits. Once migration-complete exists, automatic legacy re-import is
-prohibited. An empty or migration-incomplete replacement fails closed;
-restore a valid completed SQLite backup deliberately. Normal key deletion does
-not erase legacy copies.
+commits. Migration creates migration-complete and the independent durable
+sentinel sqlite-keyring-migration-v1; either guard prohibits automatic legacy
+re-import. Deleting the database and migration-complete alone cannot revive
+stale state while the durable sentinel remains. To intentionally start over,
+remove the database, both sentinels, and retained legacy state together. An
+empty or migration-incomplete replacement fails closed; restore a valid
+completed SQLite backup deliberately. Normal key deletion does not erase
+legacy copies.
 .TP
 .I ~/.config/jfcrypt/migration-complete
 Sentinel written after successful migration. Its presence requires a valid
 SQLite database with legacy-migrated = 1. A missing database or
 missing/incomplete migration metadata is a hard error rather than an automatic
 stale-state restoration.
+.TP
+.I ~/.config/jfcrypt/sqlite-keyring-migration-v1
+Independent durable migration guard. Its presence prohibits automatic legacy
+re-import even if keyring.sqlite and migration-complete are absent.
 .SH SECURITY NOTES
 .IP \(bu 2
 Passphrase-based encryption uses Argon2id. Defaults are time=3,
@@ -376,9 +392,14 @@ full 128-hex SHA-512 pin. Native JFCRYPT armor is not OpenPGP armor.
 Signature-required file restores reject stdin/stdout, verify before creating
 plaintext, and verify the exact consumed ciphertext again after AEAD
 authentication. Attached containers are always verified before decryption.
+Keyring-based restores and verification also require signatures by default;
+stripped envelopes and unsigned .signed files fail before plaintext output.
+Empty default keyring directories do not by themselves select this policy.
 Standalone public verification is only a precheck, not a bound restore.
 Legacy unsigned/AEAD operations reject detached-signature requirements and
-offline signer options instead of silently ignoring them. Detached public
+offline signer options instead of silently ignoring them. Use
+--allow-unsigned for an intentional AEAD-only escape; successful fallback is
+labelled "AEAD only; no creator signature checked". Detached public
 verification uses verify SIGNATURE DATA.
 .IP \(bu 2
 The ml-dsa provider has passed NIST vectors and OpenSSL interoperability tests

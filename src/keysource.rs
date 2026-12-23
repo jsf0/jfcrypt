@@ -7,12 +7,15 @@
 
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
+use ml_kem::{Encoded, EncodedSizeUser, KemCore, MlKem768};
 use rand::RngCore;
+use std::fs::OpenOptions;
+use std::io::Read;
 use std::path::Path;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::errors::{Error, Result};
-use crate::header::KdfParams;
+use crate::header::{validate_kdf_fields, KdfParams};
 use crate::xwing;
 use crate::{Options, DEFAULT_KEY_LEN, KDF_ARGON2ID, KDF_NONE, KDF_XWING, SALT_LEN};
 
@@ -51,6 +54,23 @@ impl KeySource {
                 pub_bytes.len()
             )));
         }
+
+        // FIPS 203 section 7.2 requires a modulus check in addition to the
+        // encoded-length check. RustCrypto reduces noncanonical 12-bit
+        // coefficients modulo q while decoding, so compare the re-encoding.
+        const MLKEM_ENCAP_KEY_LEN: usize = 1184;
+        let pk_m = &pub_bytes[..MLKEM_ENCAP_KEY_LEN];
+        let encoded: Encoded<<MlKem768 as KemCore>::EncapsulationKey> =
+            Encoded::<<MlKem768 as KemCore>::EncapsulationKey>::try_from(pk_m).map_err(|e| {
+                Error::invalid_public_key(format!("invalid ML-KEM-768 encapsulation key: {e}"))
+            })?;
+        let key = <MlKem768 as KemCore>::EncapsulationKey::from_bytes(&encoded);
+        if key.as_bytes().as_slice() != pk_m {
+            return Err(Error::invalid_public_key(
+                "non-canonical ML-KEM-768 encapsulation key modulus",
+            ));
+        }
+
         Ok(KeySource::XWingPublic(Box::new(XWingPublicKey {
             pk: pub_bytes.to_vec(),
         })))
@@ -303,6 +323,7 @@ impl RawKey {
                 params.algorithm
             )));
         }
+        validate_kdf_fields(params).map_err(Error::invalid_key)?;
         Ok(Zeroizing::new(self.key.to_vec()))
     }
 }
@@ -318,6 +339,8 @@ impl Drop for RawKey {
 pub struct KeyfileKey {
     key: [u8; 32],
 }
+
+const KEYFILE_MAX_SIZE: usize = 4096;
 
 /// Warn (stderr) when secret key material on disk is group- or
 /// other-accessible. Warning-only by design: keyfiles created by other
@@ -342,13 +365,56 @@ fn warn_if_permissive_perms(path: &Path) {
 fn warn_if_permissive_perms(_path: &Path) {}
 
 fn load_keyfile(path: &Path) -> Result<KeyfileKey> {
+    // Reject links and special files before opening them; in particular, a
+    // FIFO must not be able to block path-based key loading.
+    let path_metadata = std::fs::symlink_metadata(path)
+        .map_err(|e| Error::invalid_key(format!("failed to inspect keyfile: {}", e)))?;
+    if path_metadata.file_type().is_symlink() {
+        return Err(Error::invalid_key("keyfile must not be a symlink"));
+    }
+    if !path_metadata.is_file() {
+        return Err(Error::invalid_key("keyfile is not a regular file"));
+    }
+
     warn_if_permissive_perms(path);
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Close the check/open race for links and special files. These flags
+        // have no effect on ordinary regular files.
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options
+        .open(path)
+        .map_err(|e| Error::invalid_key(format!("failed to open keyfile: {}", e)))?;
+    let metadata = file
+        .metadata()
+        .map_err(|e| Error::invalid_key(format!("failed to inspect keyfile: {}", e)))?;
+    if !metadata.is_file() {
+        return Err(Error::invalid_key("keyfile is not a regular file"));
+    }
+    if metadata.len() > KEYFILE_MAX_SIZE as u64 {
+        return Err(Error::invalid_key(format!(
+            "keyfile exceeds maximum keyfile size of {} bytes",
+            KEYFILE_MAX_SIZE
+        )));
+    }
+
     // Wrap in Zeroizing immediately so any panic/early-return on the parse
-    // path still wipes the on-disk key material.
-    let data = Zeroizing::new(
-        std::fs::read(path)
-            .map_err(|e| Error::invalid_key(format!("failed to read keyfile: {}", e)))?,
-    );
+    // path still wipes the on-disk key material. The extra byte makes
+    // overflow explicit even if the file grows after `fstat`.
+    let mut data = Zeroizing::new(Vec::new());
+    file.take(KEYFILE_MAX_SIZE as u64 + 1)
+        .read_to_end(&mut data)
+        .map_err(|e| Error::invalid_key(format!("failed to read keyfile: {}", e)))?;
+    if data.len() > KEYFILE_MAX_SIZE {
+        return Err(Error::invalid_key(format!(
+            "keyfile exceeds maximum keyfile size of {} bytes",
+            KEYFILE_MAX_SIZE
+        )));
+    }
 
     // A file of exactly 32 bytes is a raw key: use it as-is. Raw keys are
     // arbitrary binary, so they may legitimately begin or end with a byte
@@ -546,5 +612,129 @@ mod tests {
         // Malformed pin -> fails closed.
         assert!(KeySource::from_xwing_public_key_pinned(&pk, "abc").is_err());
         let _ = sk; // silence unused var in non-encrypt assertions
+    }
+
+    #[test]
+    fn raw_key_rejects_kdf_inappropriate_params() {
+        let mut raw = KeySource::from_raw_bytes([7u8; 32]);
+        let valid = KdfParams {
+            algorithm: KDF_NONE.to_string(),
+            ..Default::default()
+        };
+        assert_eq!(raw.decrypt_key(&valid).unwrap().len(), 32);
+
+        let invalid = [
+            KdfParams {
+                algorithm: KDF_NONE.to_string(),
+                salt: "AA==".to_string(),
+                ..Default::default()
+            },
+            KdfParams {
+                algorithm: KDF_NONE.to_string(),
+                time: 1,
+                ..Default::default()
+            },
+            KdfParams {
+                algorithm: KDF_NONE.to_string(),
+                memory: 1024,
+                ..Default::default()
+            },
+            KdfParams {
+                algorithm: KDF_NONE.to_string(),
+                threads: 1,
+                ..Default::default()
+            },
+            KdfParams {
+                algorithm: KDF_NONE.to_string(),
+                keylen: 32,
+                ..Default::default()
+            },
+            KdfParams {
+                algorithm: KDF_NONE.to_string(),
+                ephemeral_key: "AA==".to_string(),
+                ..Default::default()
+            },
+            KdfParams {
+                algorithm: KDF_NONE.to_string(),
+                kem_ciphertext: "AA==".to_string(),
+                ..Default::default()
+            },
+        ];
+        for params in &invalid {
+            assert!(
+                raw.decrypt_key(params).is_err(),
+                "raw key accepted inappropriate parameters: {params:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn xwing_public_key_rejects_noncanonical_mlkem_coefficients() {
+        let (_, public_key) = crate::xwing::generate_key_pair().unwrap();
+        assert!(KeySource::from_xwing_public_key(&public_key).is_ok());
+
+        let mlkem_len = xwing::XWING_PUBLIC_KEY_LEN - 32;
+        for coefficient in [3329u16, 3330, 4095] {
+            // Start from an otherwise canonical all-zero ML-KEM key and set
+            // its first 12-bit coefficient to a value outside [0, q).
+            let mut invalid = vec![0u8; xwing::XWING_PUBLIC_KEY_LEN];
+            invalid[mlkem_len..].copy_from_slice(&public_key[mlkem_len..]);
+            invalid[0] = coefficient as u8;
+            invalid[1] = (coefficient >> 8) as u8;
+            assert!(
+                KeySource::from_xwing_public_key(&invalid).is_err(),
+                "noncanonical coefficient {coefficient} was accepted"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn keyfile_rejects_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.key");
+        std::fs::write(&target, [9u8; 32]).unwrap();
+        let link = dir.path().join("link.key");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let error = KeySource::from_keyfile(&link)
+            .err()
+            .expect("a symlink must not be loaded as a keyfile");
+        assert!(
+            error.to_string().contains("symlink"),
+            "symlink was not rejected explicitly: {error}"
+        );
+    }
+
+    #[test]
+    fn keyfile_rejects_non_regular_file_explicitly() {
+        let dir = tempfile::tempdir().unwrap();
+        let error = KeySource::from_keyfile(dir.path())
+            .err()
+            .expect("a directory must not be loaded as a keyfile");
+        assert!(
+            error.to_string().contains("not a regular file"),
+            "non-regular file was not rejected explicitly: {error}"
+        );
+    }
+
+    #[test]
+    fn keyfile_rejects_sparse_file_overflow_before_reading() {
+        let dir = tempfile::tempdir().unwrap();
+        let valid_path = dir.path().join("valid.key");
+        std::fs::write(&valid_path, [7u8; 32]).unwrap();
+        assert!(KeySource::from_keyfile(&valid_path).is_ok());
+
+        let sparse_path = dir.path().join("sparse.key");
+        let file = std::fs::File::create(&sparse_path).unwrap();
+        file.set_len(64 * 1024 * 1024).unwrap();
+
+        let error = KeySource::from_keyfile(&sparse_path)
+            .err()
+            .expect("sparse oversized keyfile must be rejected");
+        assert!(
+            error.to_string().contains("exceeds maximum keyfile size"),
+            "overflow was not rejected explicitly: {error}"
+        );
     }
 }

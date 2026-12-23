@@ -148,6 +148,13 @@ pub fn encapsulate(pk: &[u8]) -> Result<(Zeroizing<Vec<u8>>, Vec<u8>)> {
         })?;
     let mlkem_ek = <MlKem768 as KemCore>::EncapsulationKey::from_bytes(&ek_enc);
 
+    // FIPS 203 section 7.2: reject non-canonical 12-bit coefficient encodings.
+    if mlkem_ek.as_bytes().as_slice() != pk_m {
+        return Err(Error::invalid_public_key(
+            "invalid ML-KEM-768 encapsulation key: non-canonical encoding",
+        ));
+    }
+
     // Ephemeral X25519 key
     let mut rng = rand::thread_rng();
     let mut ek_x_bytes = Zeroizing::new([0u8; 32]);
@@ -220,6 +227,13 @@ pub(crate) fn encapsulate_deterministic(
             Error::invalid_public_key(format!("invalid ML-KEM-768 encapsulation key: {}", e))
         })?;
     let mlkem_ek = <MlKem768 as KemCore>::EncapsulationKey::from_bytes(&ek_enc);
+
+    // FIPS 203 section 7.2: reject non-canonical 12-bit coefficient encodings.
+    if mlkem_ek.as_bytes().as_slice() != pk_m {
+        return Err(Error::invalid_public_key(
+            "invalid ML-KEM-768 encapsulation key: non-canonical encoding",
+        ));
+    }
 
     // Extract ML-KEM m and X25519 ephemeral private key from eseed
     let m = B32::from(<[u8; 32]>::try_from(&eseed[0..32]).unwrap());
@@ -317,6 +331,32 @@ pub fn decapsulate(ct: &[u8], sk: &[u8; 32]) -> Result<Zeroizing<Vec<u8>>> {
 mod tests {
     use super::*;
 
+    fn set_first_mlkem_coefficient(pk: &mut [u8], coefficient: u16) {
+        assert!(coefficient < 4096);
+        // ByteEncode12 packs the first coefficient into the low 8 bits of
+        // byte 0 and the low nibble of byte 1, preserving the second one.
+        pk[0] = coefficient as u8;
+        pk[1] = (pk[1] & 0xf0) | ((coefficient >> 8) as u8);
+    }
+
+    fn assert_noncanonical_key_rejected(
+        result: Result<(Zeroizing<Vec<u8>>, Vec<u8>)>,
+        coefficient: u16,
+    ) {
+        let error = result
+            .err()
+            .unwrap_or_else(|| panic!("accepted noncanonical coefficient {coefficient}"));
+        match error {
+            Error::InvalidPublicKey(message) => {
+                assert!(
+                    message.contains("non-canonical"),
+                    "unexpected error for coefficient {coefficient}: {message}"
+                );
+            }
+            other => panic!("unexpected error for coefficient {coefficient}: {other}"),
+        }
+    }
+
     #[test]
     fn xwing_round_trip() {
         let (sk, pk) = generate_key_pair().unwrap();
@@ -357,6 +397,34 @@ mod tests {
     fn xwing_bad_pk_length() {
         let result = encapsulate(&[0u8; 100]);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn encapsulate_rejects_noncanonical_mlkem_coefficients() {
+        let (_sk, pk) = generate_key_pair().unwrap();
+        encapsulate(&pk).unwrap();
+
+        for coefficient in [3329_u16, 3330, 4095] {
+            let mut noncanonical = pk.clone();
+            set_first_mlkem_coefficient(&mut noncanonical, coefficient);
+            assert_noncanonical_key_rejected(encapsulate(&noncanonical), coefficient);
+        }
+    }
+
+    #[test]
+    fn deterministic_encapsulate_rejects_noncanonical_mlkem_coefficients() {
+        let (_sk, pk) = generate_key_pair().unwrap();
+        let eseed = [7_u8; 64];
+        encapsulate_deterministic(&pk, &eseed).unwrap();
+
+        for coefficient in [3329_u16, 3330, 4095] {
+            let mut noncanonical = pk.clone();
+            set_first_mlkem_coefficient(&mut noncanonical, coefficient);
+            assert_noncanonical_key_rejected(
+                encapsulate_deterministic(&noncanonical, &eseed),
+                coefficient,
+            );
+        }
     }
 
     #[test]

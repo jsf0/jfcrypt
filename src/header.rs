@@ -85,6 +85,60 @@ fn is_zero_u8(v: &u8) -> bool {
     *v == 0
 }
 
+fn validate_kdf_field_names<'a>(
+    algorithm: &str,
+    fields: impl IntoIterator<Item = &'a str>,
+) -> std::result::Result<(), String> {
+    let allowed: &[&str] = match algorithm {
+        KDF_ARGON2ID => &["salt", "time", "memory", "threads", "keylen"],
+        KDF_NONE => &[],
+        KDF_XWING => &["kem_ciphertext"],
+        _ => return Ok(()),
+    };
+    for field in fields {
+        if !allowed.contains(&field) {
+            return Err(format!("KDF field {field:?} is not valid for {algorithm}"));
+        }
+    }
+    Ok(())
+}
+
+/// Validate fields populated on programmatically constructed `KdfParams`.
+/// JSON presence is checked separately because explicit zero/empty values are
+/// otherwise indistinguishable from omitted fields after deserialization.
+pub(crate) fn validate_kdf_fields(params: &KdfParams) -> std::result::Result<(), String> {
+    let fields = [
+        ("salt", !params.salt.is_empty()),
+        ("time", params.time != 0),
+        ("memory", params.memory != 0),
+        ("threads", params.threads != 0),
+        ("keylen", params.keylen != 0),
+        ("ephemeral_key", !params.ephemeral_key.is_empty()),
+        ("kem_ciphertext", !params.kem_ciphertext.is_empty()),
+    ];
+    validate_kdf_field_names(
+        &params.algorithm,
+        fields
+            .into_iter()
+            .filter_map(|(name, present)| present.then_some(name)),
+    )
+}
+
+fn validate_json_kdf_fields(value: &serde_json::Value) -> std::result::Result<(), String> {
+    let Some(kdf) = value.get("kdf").and_then(serde_json::Value::as_object) else {
+        return Ok(());
+    };
+    let Some(algorithm) = kdf.get("algorithm").and_then(serde_json::Value::as_str) else {
+        return Ok(());
+    };
+    validate_kdf_field_names(
+        algorithm,
+        kdf.keys()
+            .map(String::as_str)
+            .filter(|field| *field != "algorithm"),
+    )
+}
+
 impl Header {
     /// Validate internal consistency (called by [`parse_header`]).
     pub fn validate(&self) -> Result<()> {
@@ -103,6 +157,7 @@ impl Header {
         }
         // Backward-compat: empty format defaults to base64. Just validating
         // that the value is accepted; no action needed.
+        validate_kdf_fields(&self.kdf).map_err(Error::invalid_header)?;
         match self.kdf.algorithm.as_str() {
             KDF_ARGON2ID => {
                 crate::check_argon2_params(self.kdf.time, self.kdf.memory, self.kdf.threads)
@@ -132,8 +187,8 @@ impl Header {
 
 /// Read one line (up to `\n`) and parse it as the header.
 ///
-/// Consumes exactly through the newline. Headers larger than
-/// [`MAX_HEADER_SIZE`] are rejected.
+/// On success, consumes exactly through the newline. Headers larger than
+/// [`MAX_HEADER_SIZE`] are rejected without buffering the remaining input.
 pub fn parse_header<R: BufRead>(r: &mut R) -> Result<Header> {
     let mut line = Vec::with_capacity(256);
     // read_until yields the delimiter; cap total bytes.
@@ -143,29 +198,30 @@ pub fn parse_header<R: BufRead>(r: &mut R) -> Result<Header> {
         if buf.is_empty() {
             return Err(Error::invalid_header("EOF before newline"));
         }
-        if let Some(pos) = buf.iter().position(|b| *b == b'\n') {
-            line.extend_from_slice(&buf[..=pos]);
-            total += pos + 1;
-            r.consume(pos + 1);
-            if total > MAX_HEADER_SIZE {
-                return Err(Error::invalid_header(format!(
-                    "header exceeds maximum size of {} bytes",
-                    MAX_HEADER_SIZE
-                )));
-            }
-            break;
-        } else {
-            line.extend_from_slice(buf);
-            total += buf.len();
-            let n = buf.len();
+
+        // Only inspect and copy bytes that can still fit in the header. One
+        // additional consumed byte is enough to detect overflow without
+        // copying or buffering an arbitrarily large `fill_buf()` result.
+        let room = MAX_HEADER_SIZE - total;
+        let allowed = room.min(buf.len());
+        if let Some(pos) = buf[..allowed].iter().position(|b| *b == b'\n') {
+            let n = pos + 1;
+            line.extend_from_slice(&buf[..n]);
             r.consume(n);
-            if total > MAX_HEADER_SIZE {
-                return Err(Error::invalid_header(format!(
-                    "header exceeds maximum size of {} bytes",
-                    MAX_HEADER_SIZE
-                )));
-            }
+            break;
         }
+        if buf.len() > room {
+            r.consume(room + 1);
+            return Err(Error::invalid_header(format!(
+                "header exceeds maximum size of {} bytes",
+                MAX_HEADER_SIZE
+            )));
+        }
+
+        line.extend_from_slice(buf);
+        total += buf.len();
+        let n = buf.len();
+        r.consume(n);
     }
     if line.len() > MAX_HEADER_SIZE {
         return Err(Error::invalid_header(format!(
@@ -173,6 +229,9 @@ pub fn parse_header<R: BufRead>(r: &mut R) -> Result<Header> {
             MAX_HEADER_SIZE
         )));
     }
+    let value: serde_json::Value =
+        serde_json::from_slice(&line).map_err(|e| Error::invalid_header(e.to_string()))?;
+    validate_json_kdf_fields(&value).map_err(Error::invalid_header)?;
     let h: Header =
         serde_json::from_slice(&line).map_err(|e| Error::invalid_header(e.to_string()))?;
     h.validate()?;
@@ -187,4 +246,91 @@ pub fn write_header<W: Write>(w: &mut W, h: &Header) -> Result<()> {
     w.write_all(&data)?;
     w.write_all(b"\n")?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn parse_header_stops_at_cap_for_large_newline_less_cursor() {
+        let input = vec![b'x'; 32 * 1024 * 1024];
+        let mut cursor = Cursor::new(input);
+
+        let error = parse_header(&mut cursor).unwrap_err();
+
+        assert!(matches!(error, Error::InvalidHeader(_)));
+        assert_eq!(cursor.position() as usize, MAX_HEADER_SIZE + 1);
+    }
+
+    fn json_header(kdf: serde_json::Value) -> String {
+        let mut header = serde_json::json!({
+            "version": crate::VERSION,
+            "algorithm": ALGORITHM_AES256_GCM_HKDF,
+            "kdf": kdf,
+        })
+        .to_string();
+        header.push('\n');
+        header
+    }
+
+    #[test]
+    fn parse_header_rejects_kdf_inappropriate_fields() {
+        let valid = [
+            json_header(serde_json::json!({"algorithm": KDF_NONE})),
+            json_header(serde_json::json!({
+                "algorithm": KDF_ARGON2ID,
+                "salt": "AAAAAAAAAAAAAAAAAAAAAA==",
+                "time": 1,
+                "memory": 1024,
+                "threads": 1,
+                "keylen": 32
+            })),
+            json_header(serde_json::json!({
+                "algorithm": KDF_XWING,
+                "kem_ciphertext": "AA=="
+            })),
+        ];
+        for header in valid {
+            assert!(
+                parse_header(&mut Cursor::new(header.as_bytes())).is_ok(),
+                "valid KDF fields were rejected"
+            );
+        }
+
+        let invalid = [
+            json_header(serde_json::json!({"algorithm": KDF_NONE, "keylen": 32})),
+            json_header(serde_json::json!({"algorithm": KDF_NONE, "time": 0})),
+            json_header(serde_json::json!({
+                "algorithm": KDF_ARGON2ID,
+                "salt": "AAAAAAAAAAAAAAAAAAAAAA==",
+                "time": 1,
+                "memory": 1024,
+                "threads": 1,
+                "keylen": 32,
+                "kem_ciphertext": "AA=="
+            })),
+            json_header(serde_json::json!({
+                "algorithm": KDF_XWING,
+                "kem_ciphertext": "AA==",
+                "salt": "AA=="
+            })),
+            json_header(serde_json::json!({
+                "algorithm": KDF_XWING,
+                "kem_ciphertext": "AA==",
+                "ephemeral_key": "AA=="
+            })),
+        ];
+        let mut accepted = Vec::new();
+        for (index, header) in invalid.iter().enumerate() {
+            if parse_header(&mut Cursor::new(header.as_bytes())).is_ok() {
+                accepted.push(index);
+            }
+        }
+        assert!(
+            accepted.is_empty(),
+            "inappropriate KDF fields accepted in cases {accepted:?}"
+        );
+    }
 }

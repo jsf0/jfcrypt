@@ -66,6 +66,46 @@ pub(crate) fn build_nonce(prefix: &[u8], seg: u32, last: bool) -> [u8; 12] {
     n
 }
 
+#[derive(Debug)]
+enum StickyError {
+    Io {
+        kind: std::io::ErrorKind,
+        message: String,
+    },
+    Crypto(String),
+}
+
+impl StickyError {
+    fn from_io(error: &std::io::Error) -> Self {
+        Self::Io {
+            kind: error.kind(),
+            message: error.to_string(),
+        }
+    }
+
+    fn from_error(error: &Error) -> Self {
+        match error {
+            Error::Io(error) => Self::from_io(error),
+            Error::Crypto(message) => Self::Crypto(message.clone()),
+            other => Self::Crypto(other.to_string()),
+        }
+    }
+
+    fn to_io_error(&self) -> std::io::Error {
+        match self {
+            Self::Io { kind, message } => std::io::Error::new(*kind, message.clone()),
+            Self::Crypto(message) => std::io::Error::other(Error::Crypto(message.clone())),
+        }
+    }
+
+    fn to_error(&self) -> Error {
+        match self {
+            Self::Io { kind, message } => Error::Io(std::io::Error::new(*kind, message.clone())),
+            Self::Crypto(message) => Error::Crypto(message.clone()),
+        }
+    }
+}
+
 /// Streaming encrypting writer. Accumulates plaintext and emits ciphertext
 /// segments as they fill up; the final (possibly short) segment is emitted on
 /// [`StreamEncryptor::finish`].
@@ -80,6 +120,10 @@ pub struct StreamEncryptor<W: Write> {
     buf: Zeroizing<Vec<u8>>,
     next_max: usize,
     finished: bool,
+    // A failed write may already have emitted ciphertext while leaving the
+    // segment counter unchanged. Never retry with another nonce value: all
+    // later operations must return the first failure.
+    sticky_error: Option<StickyError>,
 }
 
 impl<W: Write> StreamEncryptor<W> {
@@ -113,10 +157,20 @@ impl<W: Write> StreamEncryptor<W> {
             buf: Zeroizing::new(Vec::with_capacity(MIDDLE_PT_MAX)),
             next_max: FIRST_PT_MAX,
             finished: false,
+            sticky_error: None,
         })
     }
 
+    fn poison(&mut self, error: &Error) {
+        if self.sticky_error.is_none() {
+            self.sticky_error = Some(StickyError::from_error(error));
+        }
+    }
+
     fn flush_segment(&mut self, last: bool) -> Result<()> {
+        if let Some(error) = &self.sticky_error {
+            return Err(error.to_error());
+        }
         let nonce = build_nonce(&self.nonce_prefix, self.segment, last);
         // `buf` is `Zeroizing`, so the staged plaintext is wiped on every
         // abandonment path (error unwinding, dropped writer) as well as via
@@ -125,10 +179,19 @@ impl<W: Write> StreamEncryptor<W> {
             &mut self.buf,
             Zeroizing::new(Vec::with_capacity(MIDDLE_PT_MAX)),
         );
-        self.cipher
+        if let Err(e) = self
+            .cipher
             .encrypt_in_place(Nonce::from_slice(&nonce), b"", &mut *block)
-            .map_err(|e| Error::crypto(format!("AES-GCM encrypt failed: {}", e)))?;
-        self.inner.write_all(&block)?;
+        {
+            let error = Error::crypto(format!("AES-GCM encrypt failed: {}", e));
+            self.poison(&error);
+            return Err(error);
+        }
+        if let Err(e) = self.inner.write_all(&block) {
+            let error = Error::Io(e);
+            self.poison(&error);
+            return Err(error);
+        }
         // u32 segment counter @ 1 MiB/segment => ~4 PiB stream before overflow.
         // Practically unreachable; bail loudly rather than return a recoverable error.
         self.segment = self
@@ -150,6 +213,9 @@ impl<W: Write> StreamEncryptor<W> {
     /// Finalize encryption: emits the final segment with the last-flag set.
     /// Must be called exactly once; subsequent calls are a no-op.
     pub fn finish(mut self) -> Result<W> {
+        if let Some(error) = &self.sticky_error {
+            return Err(error.to_error());
+        }
         if self.finished {
             return Ok(self.inner);
         }
@@ -166,6 +232,9 @@ impl<W: Write> StreamEncryptor<W> {
 
 impl<W: Write> Write for StreamEncryptor<W> {
     fn write(&mut self, mut data: &[u8]) -> std::io::Result<usize> {
+        if let Some(error) = &self.sticky_error {
+            return Err(error.to_io_error());
+        }
         let total = data.len();
         while !data.is_empty() {
             let space = self.next_max - self.buf.len();
@@ -182,15 +251,28 @@ impl<W: Write> Write for StreamEncryptor<W> {
             // whatever remains (possibly empty buffer -> 0-byte payload +
             // tag). That matches Tink's behavior.
             if let Err(e) = self.flush_segment(false) {
-                // Tunnel the real error; Error::from_io recovers it.
-                return Err(std::io::Error::other(e));
+                // Preserve plain I/O errors; Error::from_io still recovers
+                // tunneled cryptographic errors at the public API boundary.
+                return Err(match e {
+                    Error::Io(error) => error,
+                    other => std::io::Error::other(other),
+                });
             }
         }
         Ok(total)
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        self.inner.flush()
+        if let Some(error) = &self.sticky_error {
+            return Err(error.to_io_error());
+        }
+        if let Err(error) = self.inner.flush() {
+            if self.sticky_error.is_none() {
+                self.sticky_error = Some(StickyError::from_io(&error));
+            }
+            return Err(error);
+        }
+        Ok(())
     }
 }
 

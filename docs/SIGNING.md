@@ -55,6 +55,12 @@ encryption, `-a` continues to armor only the inner `.jfc` payload.
 `--signature-armor` independently controls the detached packet or attached
 envelope.
 
+Attached restore and keyring-based restore require creator signatures by
+default. If an attacker strips the attached envelope, or an unsigned ciphertext
+is named `.signed` or `.signed.asc`, jfcrypt fails before creating plaintext
+instead of silently accepting AEAD-only ciphertext. An explicitly pinned
+offline key and the existing bound-signature paths continue to verify as before.
+
 ## Keyring and explicit trust
 
 The keyring root is selected by `--jfcrypt-home`, then `JFCRYPT_HOME`, then
@@ -99,11 +105,15 @@ details.
 ## Bound restore
 
 Detached restore can require a signature with `--require-signature` and an
-explicit `--signature=PATH`. Attached restore is always bound. These file-output
-modes verify before creating plaintext or loading the private decryption key,
-rewind the same opened artifact, decrypt only the exact ciphertext payload while
-recomputing `mu`, and verify again after AEAD authentication. Any failure
-deletes only the partial output created by that invocation.
+explicit `--signature=PATH`. Attached restore is always bound. Keyring-based
+restore also requires a signature by default, including when the keyring was
+selected by `JFCRYPT_HOME` or when the default `~/.config/jfcrypt` location
+contains database or retained keyring state. Empty default directories do not
+change ordinary legacy use. These file-output modes verify before creating
+plaintext or loading the private decryption key, rewind the same opened
+artifact, decrypt only the exact ciphertext payload while recomputing `mu`,
+and verify again after AEAD authentication. Any failure deletes only the
+partial output created by that invocation.
 
 ```bash
 jfcrypt decrypt backup.tar.jfc --require-signature \
@@ -113,9 +123,23 @@ jfcrypt decrypt backup.tar.jfc --require-signature \
 Bound restore deliberately rejects stdin/stdout: stdout cannot be recalled after
 an irretrievable plaintext prefix. Standalone `verify` is a public precheck,
 not a substitute for bound restore. Legacy unsigned decryption and single-file
-AEAD verification remain available; use `verify --aead` to make the latter
-explicit. Legacy paths reject `--require-signature`, `--signature`, and offline
-signer-key options rather than silently dropping them.
+AEAD verification remain available, but every successful AEAD-only result is
+labelled `AEAD only; no creator signature checked`.
+
+For a keyring/attached workflow, or for an unsigned file named `.signed`, use
+the explicit legacy escape only when creator authenticity is intentionally not
+required:
+
+```bash
+jfcrypt decrypt --allow-unsigned --output=backup.tar backup.tar.jfc
+jfcrypt verify --allow-unsigned backup.tar.jfc
+```
+
+`--allow-unsigned` does not disable verification of an attached container or
+an explicitly requested detached signature; those paths remain bound. Use
+`verify --aead` to request AEAD-only verification explicitly. Legacy paths
+reject contradictory signature requirements and offline signer options rather
+than silently dropping them.
 
 For protocol details, validation evidence, and operational rollout notes, see
 [SIGNATURES.md](SIGNATURES.md). For cryptographic and operational security

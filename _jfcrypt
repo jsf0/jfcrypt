@@ -76,6 +76,7 @@ _arguments "${_arguments_options[@]}" : \
 '--verify-key-fingerprint=[]: :_default' \
 '--jfcrypt-home=[]: :_default' \
 '--require-signature[]' \
+'--allow-unsigned[Allow legacy AEAD-only operation; no creator signature is checked]' \
 '-h[Print help]' \
 '--help[Print help]' \
 '::files:_default' \
@@ -97,6 +98,7 @@ _arguments "${_arguments_options[@]}" : \
 '--require-signature[]' \
 '--aead[]' \
 '--signature[]' \
+'--allow-unsigned[Allow legacy AEAD-only operation; no creator signature is checked]' \
 '-h[Print help]' \
 '--help[Print help]' \
 '*::files:_default' \

@@ -11,6 +11,8 @@ use std::process::ExitCode;
 
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
+use clap::parser::ValueSource;
+use clap::{Arg, ArgAction, ArgMatches};
 use zeroize::{Zeroize, Zeroizing};
 
 use jfcrypt::{
@@ -20,6 +22,13 @@ use jfcrypt::{
 };
 
 const SEALED_EXT: &str = ".jfc";
+// Direct X-Wing key documents are small, fixed-format files. Keep the same
+// bounded, non-symlink loading discipline as keyfile and signing-key loads.
+const XWING_PUBLIC_KEY_FILE_CAP: usize = 8192;
+const XWING_PRIVATE_KEY_FILE_CAP: usize = 1024 * 1024;
+// The parent extends this grammar with the M3 policy option. Keep the
+// submodule's original entry points available without dead-code warnings.
+#[allow(dead_code)]
 mod cli;
 mod keyring_cli;
 mod signing_cli;
@@ -71,6 +80,7 @@ struct CliOpts {
     verify_key_file: Option<String>,
     verify_key_fingerprint: Option<String>,
     require_signature: bool,
+    allow_unsigned: bool,
     signature_file: Option<String>,
     keyring_home: Option<String>,
     local_user: Option<String>,
@@ -159,6 +169,7 @@ fn allowed_options(command: &str) -> Option<&'static [&'static str]> {
             "--pubkey",
             "--output",
             "--require-signature",
+            "--allow-unsigned",
             "--signature",
             "--verify-key",
             "--verify-key-fingerprint",
@@ -172,6 +183,7 @@ fn allowed_options(command: &str) -> Option<&'static [&'static str]> {
             "--pubkey",
             "--output",
             "--require-signature",
+            "--allow-unsigned",
             "--signature",
             "--verify-key",
             "--verify-key-fingerprint",
@@ -258,8 +270,272 @@ fn validate_command_options(command: &str, co: &CliOpts) -> Result<(), Box<dyn s
     Ok(())
 }
 
+const PARSER_OPTION_IDS: &[&str] = &[
+    "base64",
+    "memory",
+    "iterations",
+    "keyfile",
+    "pubkey",
+    "pubkey-fingerprint",
+    "privkey",
+    "no-passphrase",
+    "passphrase-fd",
+    "output",
+    "signing-key",
+    "local-user",
+    "signature-output",
+    "signed-output",
+    "signature-armor",
+    "verify-key",
+    "verify-key-fingerprint",
+    "require-signature",
+    "allow-unsigned",
+    "signature",
+    "jfcrypt-home",
+];
+
+fn allow_unsigned_arg() -> Arg {
+    Arg::new("allow-unsigned")
+        .long("allow-unsigned")
+        .action(ArgAction::SetTrue)
+        .help("Allow legacy AEAD-only operation; no creator signature is checked")
+}
+
+/// Extend the shared clap grammar without changing the parser submodule.
+/// The parent owns the legacy policy, while the submodule remains the source
+/// of all pre-existing commands and options.
+fn parser_command() -> clap::Command {
+    cli::cli().mut_subcommands(|command| match command.get_name() {
+        "decrypt" | "verify" => command.arg(allow_unsigned_arg()),
+        _ => command,
+    })
+}
+
+fn cli_string(matches: &ArgMatches, id: &str) -> Option<String> {
+    matches.try_get_one::<String>(id).ok().flatten().cloned()
+}
+
+fn cli_fd(matches: &ArgMatches, id: &str) -> Option<i32> {
+    matches.try_get_one::<i32>(id).ok().flatten().copied()
+}
+
+fn cli_flag(matches: &ArgMatches, id: &str) -> bool {
+    matches
+        .try_get_one::<bool>(id)
+        .ok()
+        .flatten()
+        .copied()
+        .unwrap_or(false)
+}
+
+fn cli_positional(matches: &ArgMatches) -> Vec<String> {
+    matches
+        .try_get_many::<String>("files")
+        .ok()
+        .flatten()
+        .map(|values| values.cloned().collect())
+        .unwrap_or_default()
+}
+
+fn parser_opts(matches: &ArgMatches) -> Result<CliOpts, String> {
+    let mut co = CliOpts {
+        use_base64: cli_flag(matches, "base64"),
+        memory: cli_string(matches, "memory")
+            .map(|value| parse_memory(&value))
+            .transpose()?,
+        iterations: cli_string(matches, "iterations")
+            .map(|value| parse_iterations(&value))
+            .transpose()?,
+        keyfile: cli_string(matches, "keyfile"),
+        pubkey_file: cli_string(matches, "pubkey"),
+        pubkey_fingerprint: cli_string(matches, "pubkey-fingerprint"),
+        privkey_file: cli_string(matches, "privkey"),
+        no_passphrase: cli_flag(matches, "no-passphrase"),
+        passphrase_fd: cli_fd(matches, "passphrase-fd"),
+        output_file: cli_string(matches, "output"),
+        signing_key_file: cli_string(matches, "signing-key"),
+        signature_output: cli_string(matches, "signature-output"),
+        signed_output: cli_string(matches, "signed-output"),
+        signature_armor: cli_flag(matches, "signature-armor"),
+        verify_key_file: cli_string(matches, "verify-key"),
+        verify_key_fingerprint: cli_string(matches, "verify-key-fingerprint"),
+        require_signature: cli_flag(matches, "require-signature"),
+        allow_unsigned: cli_flag(matches, "allow-unsigned"),
+        signature_file: cli_string(matches, "signature"),
+        keyring_home: cli_string(matches, "jfcrypt-home"),
+        local_user: cli_string(matches, "local-user"),
+        positional: cli_positional(matches),
+        ..Default::default()
+    };
+    for id in matches.ids() {
+        if PARSER_OPTION_IDS.contains(&id.as_str())
+            && matches.value_source(id.as_str()) == Some(ValueSource::CommandLine)
+        {
+            co.provided.push(format!("--{}", id.as_str()));
+        }
+    }
+    Ok(co)
+}
+
+fn parser_command_name(name: &str, matches: &ArgMatches) -> String {
+    let command = match name {
+        "encrypt" => "--encrypt",
+        "decrypt" => "--decrypt",
+        "verify" => {
+            if cli_flag(matches, "aead-mode") {
+                "--verify-aead"
+            } else if cli_flag(matches, "signature-mode") {
+                "--verify-signature"
+            } else {
+                "--verify"
+            }
+        }
+        "sign" => {
+            if cli_flag(matches, "detach-mode") {
+                "--detach-sign"
+            } else {
+                "--sign"
+            }
+        }
+        "inspect" => "--info",
+        "keygen" => {
+            if cli_flag(matches, "keyring-mode") {
+                "--keyring-keygen"
+            } else if cli_flag(matches, "signing-mode") {
+                "--signing-keygen"
+            } else {
+                "--keygen"
+            }
+        }
+        "import-key" => "--import",
+        "export-key" => {
+            if cli_flag(matches, "secret-mode") {
+                "--export-secret-key"
+            } else {
+                "--export"
+            }
+        }
+        "list-keys" => {
+            if cli_flag(matches, "secret-mode") {
+                "--list-secret-keys"
+            } else {
+                "--list-keys"
+            }
+        }
+        "trust-key" => "--trust-key",
+        "untrust-key" => "--untrust-key",
+        "default-key" => "--default-key",
+        "clear-default-key" => "--clear-default-key",
+        "delete-key" => {
+            if cli_flag(matches, "secret-mode") {
+                "--delete-secret-key"
+            } else {
+                "--delete-key"
+            }
+        }
+        other => unreachable!("clap returned unknown subcommand {other}"),
+    };
+    command.to_string()
+}
+
+fn parse_cli() -> Result<cli::ParsedCli, String> {
+    let matches = parser_command().get_matches();
+    let meta = if matches.get_flag("man") {
+        Some(cli::Meta::Man)
+    } else {
+        matches
+            .get_one::<cli::Shell>("completions")
+            .copied()
+            .map(cli::Meta::Completions)
+    };
+    if let Some((name, subcommand)) = matches.subcommand() {
+        let command = parser_command_name(name, subcommand);
+        let opts = parser_opts(subcommand)?;
+        Ok(cli::ParsedCli {
+            command: Some(command),
+            opts,
+            meta,
+        })
+    } else {
+        Ok(cli::ParsedCli {
+            command: None,
+            opts: CliOpts::default(),
+            meta,
+        })
+    }
+}
+
+fn parser_write_completions(shell: cli::Shell) -> io::Result<()> {
+    let mut command = parser_command();
+    let mut stdout = io::stdout();
+    match shell {
+        cli::Shell::Bash => clap_complete::generate(
+            clap_complete::shells::Bash,
+            &mut command,
+            "jfcrypt",
+            &mut stdout,
+        ),
+        cli::Shell::Zsh => clap_complete::generate(
+            clap_complete::shells::Zsh,
+            &mut command,
+            "jfcrypt",
+            &mut stdout,
+        ),
+        cli::Shell::Fish => clap_complete::generate(
+            clap_complete::shells::Fish,
+            &mut command,
+            "jfcrypt",
+            &mut stdout,
+        ),
+    }
+    stdout.flush()
+}
+
+fn keyring_root_has_state(root: &Path) -> bool {
+    for name in [
+        "keyring.sqlite",
+        "keyring.sqlite-journal",
+        "keyring.sqlite-wal",
+        "migration-complete",
+        "sqlite-keyring-migration-v1",
+        "config",
+    ] {
+        match fs::symlink_metadata(root.join(name)) {
+            Ok(_) => return true,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return true,
+        }
+    }
+    for name in ["public", "private", "trust"] {
+        match fs::read_dir(root.join(name)) {
+            Ok(mut entries) => {
+                if entries.next().is_some() {
+                    return true;
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return true,
+        }
+    }
+    false
+}
+
+fn keyring_workflow_requested(co: &CliOpts) -> bool {
+    if co.keyring_home.is_some() {
+        return true;
+    }
+    if std::env::var_os("JFCRYPT_HOME").is_some_and(|path| !path.is_empty()) {
+        return true;
+    }
+    // Empty legacy directories are not an active keyring workflow. Actual
+    // database or retained keyring state still selects the secure default.
+    std::env::home_dir().is_some_and(|home| {
+        keyring_root_has_state(&Path::new(&home).join(".config").join("jfcrypt"))
+    })
+}
+
 fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let parsed = cli::parse()?;
+    let parsed = parse_cli()?;
     if let Some(meta) = parsed.meta {
         if parsed.command.is_some() {
             return Err("--man and --completions cannot be combined with a command".into());
@@ -269,7 +545,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 io::stdout().write_all(MAN_PAGE.as_bytes())?;
             }
             cli::Meta::Completions(shell) => {
-                cli::write_completions(shell)?;
+                parser_write_completions(shell)?;
             }
         }
         return Ok(());
@@ -309,6 +585,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
     validate_command_options(&command, &co)?;
+    if command == "--decrypt" && co.allow_unsigned && co.require_signature {
+        return Err("--allow-unsigned cannot be combined with --require-signature".into());
+    }
 
     match command.as_str() {
         "--encrypt" | "-e" => {
@@ -531,6 +810,22 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 result?;
             } else {
+                if !co.allow_unsigned
+                    && input_file.as_deref().is_some_and(|path| {
+                        path.ends_with(".signed") || path.ends_with(".signed.asc")
+                    })
+                {
+                    return Err(
+                        "unsigned .signed input requires an attached creator signature; use --allow-unsigned for legacy AEAD-only decryption"
+                            .into(),
+                    );
+                }
+                if !co.allow_unsigned && keyring_workflow_requested(&co) {
+                    return Err(
+                        "keyring restore requires a creator signature; unsigned input needs --allow-unsigned for legacy AEAD-only decryption"
+                            .into(),
+                    );
+                }
                 if co.signature_file.is_some() {
                     return Err("--signature requires --require-signature during decryption".into());
                 }
@@ -540,13 +835,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                             .into(),
                     );
                 }
-                let (src, mut dst) =
-                    open_io(input_file.as_deref(), co.output_file.as_deref(), false)?;
+                let output = co
+                    .output_file
+                    .clone()
+                    .or_else(|| input_file.as_deref().and_then(auto_plaintext_name));
+                let (src, mut dst) = open_io(input_file.as_deref(), output.as_deref(), false)?;
                 let res = do_decrypt(src, &mut dst, &co);
                 if res.is_err() {
                     dst.remove_failed_output();
                 }
                 res?;
+                eprintln!("AEAD only; no creator signature checked");
             }
         }
         "--verify" | "-V" => {
@@ -563,6 +862,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 return Err("verify accepts ATTACHED, SIG DATA, or one legacy AEAD file".into());
             }
             if co.positional.len() == 2 {
+                if co.allow_unsigned {
+                    return Err(
+                        "--allow-unsigned cannot be combined with detached SIGNATURE and DATA verification"
+                            .into(),
+                    );
+                }
                 match (co.verify_key_file.as_deref(), co.verify_key_fingerprint.as_deref()) {
                     (Some(key), Some(pin)) => signing_cli::run_verify_detached(
                         &co.positional[0],
@@ -600,6 +905,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     _ => return Err("explicit verification requires both --verify-key and --verify-key-fingerprint".into()),
                 }
             } else {
+                let signed_name = co
+                    .positional
+                    .first()
+                    .is_some_and(|path| path.ends_with(".signed") || path.ends_with(".signed.asc"));
+                if !co.allow_unsigned && (signed_name || keyring_workflow_requested(&co)) {
+                    return Err(
+                        "keyring/attached verification requires a creator signature; unsigned input needs --allow-unsigned for legacy AEAD-only verification"
+                            .into(),
+                    );
+                }
                 if co.verify_key_file.is_some() || co.verify_key_fingerprint.is_some() {
                     return Err(
                         "offline signer options require an attached container or SIGNATURE and DATA paths"
@@ -979,7 +1294,8 @@ fn do_encrypt<R: Read, W: Write>(
     opts: &Options,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(path) = &co.pubkey_file {
-        let data = fs::read(path).map_err(|e| format!("failed to read public key: {}", e))?;
+        let data = signing_cli::read_capped_regular_file(path, XWING_PUBLIC_KEY_FILE_CAP)
+            .map_err(|e| format!("failed to read public key: {e}"))?;
         let s = std::str::from_utf8(trim_ascii(&data))
             .map_err(|e| format!("failed to decode public key: {}", e))?;
         let decoded = B64
@@ -1070,11 +1386,10 @@ fn acquire_decrypt_key(co: &CliOpts) -> Result<KeySource, Box<dyn std::error::Er
     if let Some(path) = &co.privkey_file {
         #[cfg(unix)]
         warn_if_permissive_privkey(path);
-        // Zeroizing owns every private-key-bearing buffer from immediately
-        // after reading/decoding through every success and early-error path.
-        let data = Zeroizing::new(
-            fs::read(path).map_err(|e| format!("failed to read private key: {}", e))?,
-        );
+        // The capped reader returns a Zeroizing buffer, so private-key
+        // material is wiped on every success and early-error path.
+        let data = signing_cli::read_capped_regular_file(path, XWING_PRIVATE_KEY_FILE_CAP)
+            .map_err(|e| format!("failed to read private key: {e}"))?;
         // Encrypted private key file starts with '{' (JSON header).
         let is_encrypted = {
             let trimmed = trim_ascii(&data);
@@ -1133,6 +1448,7 @@ fn run_verify(co: &CliOpts) -> Result<(), Box<dyn std::error::Error>> {
             eprintln!("OK: stream verified (all segments authenticated)");
         }
     }
+    eprintln!("AEAD only; no creator signature checked");
     Ok(())
 }
 
@@ -1482,7 +1798,7 @@ fn trim_ascii(b: &[u8]) -> &[u8] {
     }
 }
 
-const MAN_PAGE: &str = include_str!("man_page.1");
+const MAN_PAGE: &str = include_str!("../../jfcrypt.1");
 
 #[cfg(test)]
 mod keypair_write_tests {

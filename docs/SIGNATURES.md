@@ -286,14 +286,20 @@ header, KDF/salt, encoding, and exact seed-stream validation before commit. This
 does not authenticate the container: decryption and private/public identity
 checks still occur when the key is used. Legacy bytes are left unchanged as a
 recovery source. Successful migration sets `legacy-migrated = 1`, after which
-SQLite is authoritative and later changes to legacy files are ignored. Once
-`migration-complete` exists, automatic legacy re-import is prohibited. A missing
-database, an empty or migration-incomplete replacement, or missing/incomplete
-migration metadata fails closed; restore a valid completed SQLite backup
-deliberately rather than reviving stale trust. Normal key deletion commands do
-not erase the retained legacy recovery copies. Invalid records, malformed
-protected containers, orphans, unsafe permissions, or conflicting key material
-abort migration before commit. Unknown future schema versions fail closed.
+SQLite is authoritative and later changes to legacy files are ignored. Migration
+creates both `migration-complete` and the independent durable sentinel
+`sqlite-keyring-migration-v1`; once either completed-migration guard exists,
+automatic legacy re-import is prohibited. In particular, deleting the database
+and `migration-complete` alone cannot revive revoked trust, deleted private keys,
+or cleared defaults while the durable sentinel remains. A missing database, an
+empty or migration-incomplete replacement, or missing/incomplete migration
+metadata fails closed; restore a valid completed SQLite backup deliberately
+rather than reviving stale trust. To intentionally start over, remove the
+database, both sentinels, and retained legacy state together. Normal key deletion
+commands do not erase the retained legacy recovery copies. Invalid records,
+malformed protected containers, orphans, unsafe permissions, or conflicting key
+material abort migration before commit. Unknown future schema versions fail
+closed.
 
 This storage change does not alter signature packets, signature contexts, key
 fingerprints, public/private export formats, or the explicit-trust and bound

@@ -149,7 +149,7 @@ _jfcrypt() {
             return 0
             ;;
         jfcrypt__subcmd__decrypt)
-            opts="-k -o -h --privkey --keyfile --pass-fd --passphrase-fd --pubkey --output --require-signature --signature --verify-key --verify-key-fingerprint --jfcrypt-home --help"
+            opts="-k -o -h --privkey --keyfile --pass-fd --passphrase-fd --pubkey --output --require-signature --signature --verify-key --verify-key-fingerprint --jfcrypt-home --allow-unsigned --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -785,7 +785,7 @@ _jfcrypt() {
             return 0
             ;;
         jfcrypt__subcmd__verify)
-            opts="-k -o -h --privkey --keyfile --pass-fd --passphrase-fd --pubkey --output --require-signature --verify-key --verify-key-fingerprint --jfcrypt-home --aead --signature --help"
+            opts="-k -o -h --privkey --keyfile --pass-fd --passphrase-fd --pubkey --output --require-signature --verify-key --verify-key-fingerprint --jfcrypt-home --aead --signature --allow-unsigned --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0

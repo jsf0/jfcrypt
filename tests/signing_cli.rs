@@ -70,6 +70,66 @@ fn signing_keygen_creates_standard_owner_only_keys() {
     assert_eq!(expected.len(), 128);
 }
 
+#[cfg(unix)]
+#[test]
+fn standalone_private_key_permissive_mode_warns_on_load_and_import() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_tmp, dir) = temp();
+    assert!(
+        run(&dir, &["keygen", "--signing", "signer", "--no-passphrase"])
+            .status
+            .success()
+    );
+    fs::set_permissions(dir.join("signer.key"), fs::Permissions::from_mode(0o644)).unwrap();
+    fs::write(dir.join("data.bin"), b"payload").unwrap();
+    let warning = "jfcrypt: warning: private key file signer.key is group/world-accessible (0644); consider chmod 600";
+
+    let output = run(
+        &dir,
+        &[
+            "sign",
+            "--detach",
+            "data.bin",
+            "--signing-key=signer.key",
+            "--signature-output=permissive.sig",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains(warning),
+        "missing standalone load warning: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let output = run_with_stdin(
+        &dir,
+        &[
+            "import-key",
+            "signer.key",
+            "--jfcrypt-home=ring",
+            "--pass-fd=0",
+            "-m=1M",
+            "-i=1",
+        ],
+        b"import passphrase\n",
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains(warning),
+        "missing import warning: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 #[test]
 fn signing_keygen_passphrase_fd_round_trip() {
     let (_tmp, dir) = temp();

@@ -20,6 +20,7 @@ fn jfcrypt(dir: &Path, args: &[&str]) -> Command {
     c.current_dir(dir)
         .args(args)
         .env("HOME", dir)
+        .env_remove("JFCRYPT_HOME")
         .env_remove("JFCRYPT_PASSPHRASE")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -653,4 +654,449 @@ fn informational_commands_reject_extra_arguments() {
             "extra argument was ignored: {args:?}"
         );
     }
+}
+
+#[test]
+fn unsigned_signed_name_decrypt_fails_without_plaintext() {
+    let (_tmp, dir) = temp();
+    std::fs::write(dir.join("k.key"), [0x42u8; 32]).unwrap();
+    std::fs::write(dir.join("data.txt"), b"unsigned signed-name payload\n").unwrap();
+    let encrypted = jfcrypt(
+        &dir,
+        &["encrypt", "-k=k.key", "--output=fake.signed", "data.txt"],
+    )
+    .output()
+    .unwrap();
+    assert!(
+        encrypted.status.success(),
+        "fixture encryption failed: {}",
+        String::from_utf8_lossy(&encrypted.stderr)
+    );
+
+    let output = jfcrypt(
+        &dir,
+        &["decrypt", "-k=k.key", "--output=fake.out", "fake.signed"],
+    )
+    .output()
+    .unwrap();
+    assert!(
+        !output.status.success(),
+        "an unsigned .signed file must not silently use AEAD-only decryption"
+    );
+    assert!(!dir.join("fake.out").exists());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("signature"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn allow_unsigned_decrypt_is_explicitly_labeled_aead_only() {
+    let (_tmp, dir) = temp();
+    encrypt_with_pass(&dir, "data.txt");
+    std::fs::copy(dir.join("data.txt.jfc"), dir.join("fake.signed")).unwrap();
+
+    let output = jfcrypt(
+        &dir,
+        &[
+            "decrypt",
+            "--allow-unsigned",
+            "--output=legacy.out",
+            "fake.signed",
+        ],
+    )
+    .env("JFCRYPT_PASSPHRASE", PASS)
+    .output()
+    .unwrap();
+    assert!(
+        output.status.success(),
+        "explicit legacy escape failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        std::fs::read(dir.join("legacy.out")).unwrap(),
+        b"cli test payload\n"
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("AEAD only; no creator signature checked"),
+        "legacy output was not labelled: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn allow_unsigned_signed_name_auto_names_plaintext() {
+    let (_tmp, dir) = temp();
+    encrypt_with_pass(&dir, "data.txt");
+    std::fs::copy(dir.join("data.txt.jfc"), dir.join("data.txt.jfc.signed")).unwrap();
+    std::fs::remove_file(dir.join("data.txt")).unwrap();
+
+    let output = jfcrypt(
+        &dir,
+        &["decrypt", "--allow-unsigned", "data.txt.jfc.signed"],
+    )
+    .env("JFCRYPT_PASSPHRASE", PASS)
+    .output()
+    .unwrap();
+    assert!(
+        output.status.success(),
+        "auto-named legacy escape failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        std::fs::read(dir.join("data.txt")).unwrap(),
+        b"cli test payload\n"
+    );
+}
+
+#[test]
+fn legacy_decrypt_without_keyring_is_labeled_aead_only() {
+    let (_tmp, dir) = temp();
+    encrypt_with_pass(&dir, "data.txt");
+
+    let output = jfcrypt(
+        &dir,
+        &["decrypt", "--output=ordinary-legacy.out", "data.txt.jfc"],
+    )
+    .env("JFCRYPT_PASSPHRASE", PASS)
+    .output()
+    .unwrap();
+    assert!(
+        output.status.success(),
+        "ordinary legacy decrypt failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("AEAD only; no creator signature checked"),
+        "legacy output was not labelled: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn stripped_keyring_decrypt_requires_signature_by_default() {
+    let (_tmp, dir) = temp();
+    encrypt_with_pass(&dir, "data.txt");
+    std::fs::copy(dir.join("data.txt.jfc"), dir.join("stripped.jfc")).unwrap();
+
+    let output = jfcrypt(
+        &dir,
+        &[
+            "decrypt",
+            "--jfcrypt-home=ring",
+            "--output=stripped.out",
+            "stripped.jfc",
+        ],
+    )
+    .env("JFCRYPT_PASSPHRASE", PASS)
+    .output()
+    .unwrap();
+    assert!(
+        !output.status.success(),
+        "a stripped envelope downgraded a keyring restore to AEAD-only success"
+    );
+    assert!(!dir.join("stripped.out").exists());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("signature"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn stripped_keyring_verify_requires_signature_by_default() {
+    let (_tmp, dir) = temp();
+    encrypt_with_pass(&dir, "data.txt");
+    std::fs::copy(dir.join("data.txt.jfc"), dir.join("stripped.jfc")).unwrap();
+
+    let output = jfcrypt(&dir, &["verify", "--jfcrypt-home=ring", "stripped.jfc"])
+        .env("JFCRYPT_PASSPHRASE", PASS)
+        .output()
+        .unwrap();
+    assert!(
+        !output.status.success(),
+        "a stripped envelope downgraded keyring verification to AEAD-only success"
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("signature"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn allow_unsigned_verify_is_labeled_aead_only() {
+    let (_tmp, dir) = temp();
+    encrypt_with_pass(&dir, "data.txt");
+    std::fs::copy(dir.join("data.txt.jfc"), dir.join("stripped.jfc")).unwrap();
+
+    let output = jfcrypt(
+        &dir,
+        &[
+            "verify",
+            "--allow-unsigned",
+            "--jfcrypt-home=ring",
+            "stripped.jfc",
+        ],
+    )
+    .env("JFCRYPT_PASSPHRASE", PASS)
+    .output()
+    .unwrap();
+    assert!(
+        output.status.success(),
+        "explicit legacy verification failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("AEAD only; no creator signature checked"),
+        "legacy verification was not labelled: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn jf_crypt_home_environment_enables_signature_required_decrypt() {
+    let (_tmp, dir) = temp();
+    encrypt_with_pass(&dir, "data.txt");
+
+    let output = jfcrypt(
+        &dir,
+        &["decrypt", "--output=environment.out", "data.txt.jfc"],
+    )
+    .env("JFCRYPT_HOME", "ring")
+    .env("JFCRYPT_PASSPHRASE", PASS)
+    .output()
+    .unwrap();
+    assert!(!output.status.success());
+    assert!(!dir.join("environment.out").exists());
+}
+
+#[test]
+fn empty_default_keyring_directory_preserves_ordinary_legacy_decrypt() {
+    let (_tmp, dir) = temp();
+    std::fs::create_dir_all(dir.join(".config/jfcrypt")).unwrap();
+    encrypt_with_pass(&dir, "data.txt");
+
+    let output = jfcrypt(
+        &dir,
+        &["decrypt", "--output=default-ring.out", "data.txt.jfc"],
+    )
+    .env("JFCRYPT_PASSPHRASE", PASS)
+    .output()
+    .unwrap();
+    assert!(
+        output.status.success(),
+        "an empty default keyring directory must not change legacy decrypt: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(dir.join("default-ring.out").exists());
+}
+
+#[test]
+fn durable_migration_sentinel_enables_signature_required_decrypt() {
+    let (_tmp, dir) = temp();
+    std::fs::create_dir_all(dir.join(".config/jfcrypt")).unwrap();
+    std::fs::write(
+        dir.join(".config/jfcrypt/sqlite-keyring-migration-v1"),
+        b"jfcrypt-sqlite-keyring-durable-v1\n",
+    )
+    .unwrap();
+    encrypt_with_pass(&dir, "data.txt");
+
+    let output = jfcrypt(
+        &dir,
+        &["decrypt", "--output=durable-ring.out", "data.txt.jfc"],
+    )
+    .env("JFCRYPT_PASSPHRASE", PASS)
+    .output()
+    .unwrap();
+    assert!(!output.status.success());
+    assert!(!dir.join("durable-ring.out").exists());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("signature"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn default_keyring_database_enables_signature_required_decrypt() {
+    let (_tmp, dir) = temp();
+    std::fs::create_dir_all(dir.join(".config/jfcrypt")).unwrap();
+    std::fs::write(dir.join(".config/jfcrypt/keyring.sqlite"), []).unwrap();
+    encrypt_with_pass(&dir, "data.txt");
+
+    let output = jfcrypt(
+        &dir,
+        &["decrypt", "--output=default-db.out", "data.txt.jfc"],
+    )
+    .env("JFCRYPT_PASSPHRASE", PASS)
+    .output()
+    .unwrap();
+    assert!(!output.status.success());
+    assert!(!dir.join("default-db.out").exists());
+}
+
+#[test]
+fn allow_unsigned_rejects_explicit_signature_requirements() {
+    let (_tmp, dir) = temp();
+    encrypt_with_pass(&dir, "data.txt");
+
+    let decrypt = jfcrypt(
+        &dir,
+        &[
+            "decrypt",
+            "--allow-unsigned",
+            "--require-signature",
+            "--signature=missing.sig",
+            "--output=conflict.out",
+            "data.txt.jfc",
+        ],
+    )
+    .env("JFCRYPT_PASSPHRASE", PASS)
+    .output()
+    .unwrap();
+    assert!(!decrypt.status.success());
+    assert!(!dir.join("conflict.out").exists());
+    assert!(
+        String::from_utf8_lossy(&decrypt.stderr).contains("cannot be combined"),
+        "unexpected decrypt error: {}",
+        String::from_utf8_lossy(&decrypt.stderr)
+    );
+
+    let verify = jfcrypt(
+        &dir,
+        &["verify", "--allow-unsigned", "missing.sig", "data.txt.jfc"],
+    )
+    .env("JFCRYPT_PASSPHRASE", PASS)
+    .output()
+    .unwrap();
+    assert!(!verify.status.success());
+    assert!(
+        String::from_utf8_lossy(&verify.stderr).contains("cannot be combined"),
+        "unexpected verify error: {}",
+        String::from_utf8_lossy(&verify.stderr)
+    );
+}
+
+#[test]
+fn allow_unsigned_is_documented_in_help_man_and_completions() {
+    let (_tmp, dir) = temp();
+    for args in [
+        &["decrypt", "--help"][..],
+        &["verify", "--help"][..],
+        &["--man"][..],
+    ] {
+        let output = jfcrypt(&dir, args).output().unwrap();
+        assert!(
+            output.status.success(),
+            "documentation command failed: {args:?}"
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("--allow-unsigned"),
+            "missing --allow-unsigned in {args:?}: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+    for shell in ["bash", "zsh", "fish"] {
+        let output = jfcrypt(&dir, &["--completions", shell]).output().unwrap();
+        assert!(output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("allow-unsigned"),
+            "missing allow-unsigned in {shell} completions"
+        );
+    }
+}
+
+fn make_sparse(path: &Path, len: u64) {
+    let file = std::fs::File::create(path).unwrap();
+    file.set_len(len).unwrap();
+}
+
+#[test]
+fn oversized_public_key_file_is_rejected_at_cap() {
+    let (_tmp, dir) = temp();
+    std::fs::write(dir.join("data.txt"), b"public key cap\n").unwrap();
+    make_sparse(&dir.join("sparse.pub"), 64 * 1024 * 1024);
+
+    let output = jfcrypt(
+        &dir,
+        &[
+            "encrypt",
+            "--pubkey=sparse.pub",
+            "--output=cap.jfc",
+            "data.txt",
+        ],
+    )
+    .output()
+    .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("exceeds") && stderr.contains("cap"),
+        "oversized public key did not fail at the explicit cap: {}",
+        stderr
+    );
+    assert!(!dir.join("cap.jfc").exists());
+}
+
+#[test]
+fn oversized_private_key_file_is_rejected_at_cap() {
+    let (_tmp, dir) = temp();
+    let _fingerprint = keygen(&dir, "capkey");
+    std::fs::write(dir.join("data.txt"), b"private key cap\n").unwrap();
+    let encrypted = jfcrypt(&dir, &["encrypt", "--pubkey=capkey.pub", "data.txt"])
+        .output()
+        .unwrap();
+    assert!(encrypted.status.success());
+    make_sparse(&dir.join("sparse.key"), 64 * 1024 * 1024);
+
+    let output = jfcrypt(
+        &dir,
+        &[
+            "decrypt",
+            "--privkey=sparse.key",
+            "--output=cap.out",
+            "data.txt.jfc",
+        ],
+    )
+    .output()
+    .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("exceeds") && stderr.contains("cap"),
+        "oversized private key did not fail at the explicit cap: {}",
+        stderr
+    );
+    assert!(!dir.join("cap.out").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn direct_public_key_symlink_is_rejected() {
+    let (_tmp, dir) = temp();
+    let _fingerprint = keygen(&dir, "linkkey");
+    std::os::unix::fs::symlink("linkkey.pub", dir.join("link.pub")).unwrap();
+    std::fs::write(dir.join("data.txt"), b"symlink key\n").unwrap();
+
+    let output = jfcrypt(
+        &dir,
+        &[
+            "encrypt",
+            "--pubkey=link.pub",
+            "--output=link.jfc",
+            "data.txt",
+        ],
+    )
+    .output()
+    .unwrap();
+    assert!(!output.status.success(), "direct key symlink was followed");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("non-symlink"),
+        "symlink was not rejected explicitly: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!dir.join("link.jfc").exists());
 }

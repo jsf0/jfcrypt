@@ -235,3 +235,39 @@ root still failed closed with explicit keyring errors.
 - Staged `make DESTDIR=... PREFIX=/usr install`, stripped-binary version smoke,
   and full staged signature probes — **pass**.
 - `git diff --check` — **pass**.
+
+## 2026-12-23 cryptographic security analysis remediation
+
+**Baseline:** `851c38e188a1b2be4b029bb25ae2259b5d08dad0`; review report:
+`jfcrypt-crypto-security-analysis-2026-12-23.md`.
+
+All five medium issue groups and five lower-severity findings were addressed:
+
+- **M1:** normal and deterministic X-Wing encapsulation now perform the FIPS 203
+  ML-KEM modulus/re-encoding check; `KeySource` also validates public keys.
+- **M2:** streaming encryption poisons itself after write/flush failures, so
+  retries cannot reuse a GCM nonce for different plaintext.
+- **M3:** attached and active-keyring restores require creator signatures by
+  default. Stripped envelopes and unsigned `.signed` inputs fail before plaintext
+  output; `--allow-unsigned` explicitly selects labelled legacy AEAD-only behavior.
+- **M4:** keyring migration has an independent durable sentinel,
+  `sqlite-keyring-migration-v1`. Deleting the database and old sentinel cannot
+  revive revoked trust, private keys, or defaults; intentional reset requires
+  removing the database, both sentinels, and retained legacy state together.
+- **M5:** header copying and protected-key payload validation are bounded, and
+  keyfile/direct CLI key loading uses regular-file, non-symlink, capped reads.
+- **L1:** base64 verification reports measured segment and ciphertext counters.
+- **L2:** KDF-inappropriate JSON fields are rejected. The remaining AEAD-only
+  header/representation malleability is documented in `docs/SECURITY.md`.
+- **L3:** streaming armor rejects padding on nonfinal blocks.
+- **L4:** standalone ML-DSA private-key loading/import emits permissive-mode warnings.
+- **L5:** boundary tests use the exported plaintext/wire constants and cover exact limits.
+
+**Final verification:** debug and release `cargo test --locked` each passed **246
+unit/integration tests plus 1 doctest (247 total), with 1 intentional 1 GiB probe
+ignored and 0 failures**;
+`cargo clippy --all-targets --locked -- -D warnings`, rustfmt, `git diff --check`,
+`cargo audit` (159 dependencies, 0 vulnerabilities), gitleaks history/filesystem
+scans, and Semgrep (51 rules, 0 findings) passed. Historical CLI probes passed
+**35/35**, signature probes **17/17**, man-page lint and a staged install with a
+stripped-binary version smoke test also passed.
