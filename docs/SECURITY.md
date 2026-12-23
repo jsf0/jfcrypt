@@ -34,7 +34,7 @@
   threads ≤ 64), enforced identically when encrypting and parsing headers.
 - The header `version` is pinned to the supported set (`1.0.0`); unknown
   versions are rejected rather than mis-parsed.
-- `--verify` authenticates the whole file with the same segment keys and nonces
+- `verify` authenticates the whole file with the same segment keys and nonces
   as decrypt and preserves truncation detection.
 
 ## Operational security notes
@@ -68,13 +68,13 @@
   before the final segment is known. On stdout, a truncated or corrupted file
   can therefore yield a plaintext prefix even though jfcrypt later exits
   nonzero. Failed file outputs are deleted, but stdout cannot be recalled; when
-  whole-file completeness is required before processing, run `--verify`
+  whole-file completeness is required before processing, run `verify`
   successfully first (and do not replace the file between passes).
 - AES-256-GCM is not key-committing (a theoretical concern in raw-key mode with
   adversarial ciphertexts).
 - There is no automatic X-Wing encryption-key rotation mechanism; generate new
   encryption keys and re-encrypt if a KEM key is compromised. ML-DSA trust can
-  be revoked explicitly with `--untrust-key`.
+  be revoked explicitly with `untrust-key`.
 - The `rust-argon2` crate does not zeroize its internal scratch memory; pending
   an upstream fix or migration to RustCrypto `argon2` when its `parallel`
   feature reaches stable.

@@ -1,9 +1,9 @@
-.TH JFCRYPT 1 "2026-12-22" "jfcrypt 1.0.0" "User Commands"
+.TH JFCRYPT 1 "2026-12-23" "jfcrypt 1.0.0" "User Commands"
 .SH NAME
 jfcrypt \- streaming authenticated encryption for large files
 .SH SYNOPSIS
 .B jfcrypt
-.I command
+.I verb
 .RI [ options ]
 .RI [ file ]
 .SH DESCRIPTION
@@ -15,105 +15,99 @@ combined with ML-KEM-768 (FIPS 203). It also provides independent ML-DSA-87
 (FIPS 204) creator signatures over exact ciphertext, with detached and attached
 containers, explicit trust, and verified-before-plaintext restoration.
 .PP
-When a file is provided, output is auto-named by appending or stripping the
-.I .jfc
-extension. Attached restores also strip .jfc.signed or .jfc.signed.asc when
-using the conventional names. Without a file, jfcrypt reads STDIN and writes
-STDOUT.
+Commands are verbs. When a file is provided, output is auto-named by appending
+or stripping the .jfc extension. Attached restores also strip .jfc.signed or
+\&.jfc.signed.asc when using the conventional names. Without a file, jfcrypt
+reads STDIN and writes STDOUT.
 .PP
-Value options accept both --option=VALUE and --option VALUE, including
-short forms.
+Value options accept both --option=VALUE and --option VALUE, including short
+forms.
 .SH COMMANDS
 .TP
-.B \-\-encrypt, \-e
+.B encrypt
 Encrypt a file or STDIN.
 .TP
-.B \-\-decrypt, \-d
-Decrypt a file or STDIN.
+.B decrypt
+Decrypt a file or STDIN; attached containers are signature-verified.
 .TP
-.B \-\-verify, \-V
-With two paths, verify a detached SIGNATURE against DATA. With one attached
-container, verify its embedded signature. Ordinary single encrypted files and
-STDIN retain legacy whole-file AES-GCM verification without producing plaintext.
-Detached signatures are never discovered from sibling filenames.
+.B verify
+Verify attached, detached, or legacy AEAD input. With two paths, verify a
+detached SIGNATURE against DATA. Detached signatures are never discovered
+from sibling filenames.
+.RS
 .TP
-.B \-\-verify-aead
-Explicitly select legacy whole-file AEAD verification for one encrypted file or
-STDIN. This never performs signature verification.
+.B \-\-aead
+Explicitly select legacy whole-file AEAD verification for one encrypted file
+or STDIN. This never performs signature verification.
 .TP
-.B \-\-verify-signature
-Explicit signature verification for ATTACHED or SIG DATA. Uses the explicitly
-pinned offline key or a trusted keyring entry.
+.B \-\-signature
+Explicitly select signature verification for ATTACHED or SIG DATA. Uses the
+explicitly pinned offline key or a trusted keyring entry.
+.RE
 .TP
-.B \-\-detach-sign FILE
+.B sign \-\-attached
+Create an attached FILE.signed, or FILE.signed.asc with signature armor.
+.TP
+.B sign \-\-detach
 Sign exact ciphertext FILE into FILE.sig, or FILE.asc with signature armor.
 .TP
-.B \-\-sign FILE
-Create attached FILE.signed, or FILE.signed.asc with signature armor.
-.TP
-.BI \-\-signing-keygen " [name]"
-Generate standalone ML-DSA-87 seed-only private and SPKI public key files.
-.TP
-.B \-\-keyring-keygen
-Generate a passphrase-protected private signing key in the local keyring.
-.TP
-.B \-\-generate-key
-Alias for
-.BR \-\-keyring-keygen .
-.TP
-.B \-\-import FILE
-Import public or protected private signing material in binary DER/container form
-or corresponding strict native key armor. Import is always untrusted.
-.TP
-.B \-\-trust-key FP
-Explicitly trust a full 128-hex SPKI SHA-512 fingerprint.
-.TP
-.B \-\-untrust-key FP
-Revoke local trust. Verification fails closed.
-.TP
-.B \-\-default-key FP
-Set the default private signing key. Requires the corresponding
-protected private blob but does not decrypt it. Use \-\-local-user for a
-one-operation override.
-.TP
-.B \-\-clear-default-key
-Clear the configured default signing-key selection.
-.TP
-.B \-\-list-keys, \-\-list-secret-keys, \-\-fingerprint
-List public/trust or private-key fingerprints without exposing private material.
-.TP
-.B \-\-export FP, \-\-export-secret-key FP
-Export canonical public SPKI or protected private key material.
-.TP
-.B \-\-delete-key FP, \-\-delete-secret-key FP
-Delete public/trust state and private material only through their separate,
-explicit operations.
-.TP
-.B \-\-info
+.B inspect
 Show the header metadata of an encrypted file as JSON.
 .TP
-.BI \-\-keygen " [name]"
-Generate a hybrid X25519 + ML-KEM-768 keypair. Writes
-.IB name .pub
-and
-.IB name .key
+.B keygen
+Generate a hybrid X25519 + ML-KEM-768 keypair. Writes name.pub and name.key
 (default name: jfcrypt).
+.RS
 .TP
-.B \-\-help, \-h
-Show usage.
+.B \-\-signing
+Generate standalone ML-DSA-87 seed-only private and SPKI public key files.
+.TP
+.B \-\-keyring
+Generate a passphrase-protected private signing key in the local keyring.
+.RE
+.TP
+.B import-key FILE
+Import public or protected private signing material in binary DER/container
+form or corresponding strict native key armor. Import is always untrusted.
+.TP
+.B trust-key FP
+Explicitly trust a full 128-hex SPKI SHA-512 fingerprint.
+.TP
+.B untrust-key FP
+Revoke local trust. Verification fails closed.
+.TP
+.B default-key FP
+Set the default private signing key. Requires the corresponding protected
+private blob but does not decrypt it. Use --local-user for a one-operation
+override.
+.TP
+.B clear-default-key
+Clear the configured default signing-key selection.
+.TP
+.B list-keys
+List public/trust or private-key fingerprints without exposing private
+material. Use --secret to list only entries with private material.
+.TP
+.B export-key FP
+Export canonical public SPKI or, with --secret, protected private key material.
+.TP
+.B delete-key FP
+Delete public/trust state and, with --secret, private material only through
+their separate explicit operations.
+.TP
+.B help
+Show global or command-specific help.
 .TP
 .B \-\-version, \-v
-Show version.
+Show version information.
 .SH OPTIONS
 .TP
 .B \-\-base64, \-b
 Use base64 encoding for the ciphertext body (text-safe but ~33% larger).
 .TP
 .B \-\-armor, \-a
-Alias for
-.BR \-\-base64 .
-During standalone signing, -a also selects signature armor. During encryption,
-it continues to armor only the inner ciphertext.
+Alias for --base64. During standalone signing, -a also selects signature
+armor. During encryption, it continues to armor only the inner ciphertext.
 .TP
 .B \-\-signature-armor
 Independently armor the detached packet or attached envelope.
@@ -124,8 +118,7 @@ jfcrypt-protected, or corresponding native private-key armor).
 .TP
 .BI \-\-local-user= FP
 Select a keyring private signing key by full fingerprint. Mutually exclusive
-with
-.BR \-\-signing-key .
+with --signing-key.
 .TP
 .BI \-\-verify-key= PATH
 Select an offline SPKI verification key in canonical DER or native public-key
@@ -146,16 +139,15 @@ created before the first signature check, and consumed ciphertext is verified
 again after AEAD authentication.
 .TP
 .BI \-\-signature= PATH
-Detached signature used with --require-signature. Never inferred from siblings.
+Detached signature used with --require-signature during decryption. Never
+inferred from siblings. With verify, --signature instead selects signature
+mode and does not take a path.
 .TP
 .BI \-\-jfcrypt-home= PATH
 Override JFCRYPT_HOME and the default ~/.config/jfcrypt keyring root.
 .TP
 .BI \-\-memory= SIZE ", \-m=" SIZE
-Argon2 memory cost. Accepts suffixes (e.g.
-.IR 64M ", " 1G )
-or the literal
-.I auto
+Argon2 memory cost. Accepts suffixes (e.g. 64M or 1G) or the literal auto
 to pick a value based on available RAM (clamped to [256 MiB, 1 GiB]).
 Default: 1G.
 .TP
@@ -166,36 +158,28 @@ Argon2 iterations. Default: 3.
 Use a 32-byte keyfile instead of a passphrase.
 .TP
 .BI \-\-pubkey= PATH
-Encrypt with a hybrid public key produced by
-.BR \-\-keygen .
+Encrypt with a hybrid public key produced by keygen.
 .TP
 .BI \-\-pubkey\-fingerprint= FINGERPRINT
-Require the key loaded via the \-\-pubkey=PATH key to have exactly this
-fingerprint (the Fingerprint value printed by \-\-keygen). Colons and case
-are ignored when comparing. If the key file has been substituted for another
-key, encryption aborts with an error instead of encrypting to the attacker's
-key. Requires \-\-pubkey.
+Require the key loaded via --pubkey=PATH to have exactly this fingerprint
+(the Fingerprint value printed by keygen). Colons and case are ignored when
+comparing. A substituted key aborts encryption. Requires --pubkey.
 .TP
 .BI \-\-privkey= PATH
-Decrypt with a hybrid private key produced by
-.BR \-\-keygen .
+Decrypt with a hybrid private key produced by keygen.
 .TP
 .BI \-\-output= PATH ", \-o=" PATH
 Override the auto-named output file.
 .TP
 .B \-\-no\-passphrase
-Used with
-.BR \-\-keygen :
-write the private key unencrypted.
+With keygen, write the private key unencrypted where supported.
 .TP
 .BI \-\-passphrase\-fd= FD
 Read the passphrase from file descriptor FD. Preferred for scripts because it
-avoids exposing the passphrase through shell history or the process
-environment.
+avoids exposing the passphrase through shell history or the process environment.
 .TP
 .BI \-\-pass\-fd= FD
-Alias for
-.BR \-\-passphrase\-fd .
+Alias for --passphrase-fd.
 .TP
 .BI \-\-completions " SHELL"
 Print a shell completion script (bash, zsh, or fish) to stdout.
@@ -207,10 +191,10 @@ Generate a signing keypair and detached signature:
 .PP
 .RS
 .nf
-jfcrypt --signing-keygen backup-signing
-jfcrypt --detach-sign backup.tar.jfc --signing-key=backup-signing.key
-jfcrypt --verify backup.tar.jfc.sig backup.tar.jfc \
-    --verify-key=backup-signing.pub \
+jfcrypt keygen --signing backup-signing
+jfcrypt sign --detach backup.tar.jfc --signing-key=backup-signing.key
+jfcrypt verify backup.tar.jfc.sig backup.tar.jfc \\
+    --verify-key=backup-signing.pub \\
     --verify-key-fingerprint=FULL_128_HEX_SPKI_SHA512
 .fi
 .RE
@@ -219,9 +203,9 @@ Import, explicitly trust, and use keyring key-ID lookup:
 .PP
 .RS
 .nf
-jfcrypt --import backup-signing.pub
-jfcrypt --trust-key FULL_128_HEX_SPKI_SHA512
-jfcrypt --verify backup.tar.jfc.sig backup.tar.jfc
+jfcrypt import-key backup-signing.pub
+jfcrypt trust-key FULL_128_HEX_SPKI_SHA512
+jfcrypt verify backup.tar.jfc.sig backup.tar.jfc
 .fi
 .RE
 .PP
@@ -229,10 +213,10 @@ Create an attached envelope during encryption and restore it:
 .PP
 .RS
 .nf
-jfcrypt -e backup.tar --signing-key=backup-signing.key \
+jfcrypt encrypt backup.tar --signing-key=backup-signing.key \\
     --signed-output=backup.tar.jfc.signed
-jfcrypt -d backup.tar.jfc.signed --output=backup.tar \
-    --verify-key=backup-signing.pub \
+jfcrypt decrypt backup.tar.jfc.signed --output=backup.tar \\
+    --verify-key=backup-signing.pub \\
     --verify-key-fingerprint=FULL_128_HEX_SPKI_SHA512
 .fi
 .RE
@@ -241,24 +225,17 @@ Bind a detached signature to file restoration:
 .PP
 .RS
 .nf
-jfcrypt -d backup.tar.jfc --require-signature \
+jfcrypt decrypt backup.tar.jfc --require-signature \\
     --signature=backup.tar.jfc.sig --output=backup.tar
 .fi
 .RE
 .PP
-Encrypt a file with a passphrase:
+Encrypt and decrypt a file with a passphrase:
 .PP
 .RS
 .nf
-jfcrypt -e backup.tar
-.fi
-.RE
-.PP
-Decrypt a file:
-.PP
-.RS
-.nf
-jfcrypt -d backup.tar.jfc
+jfcrypt encrypt backup.tar
+jfcrypt decrypt backup.tar.jfc
 .fi
 .RE
 .PP
@@ -266,7 +243,7 @@ Verify a file without writing plaintext anywhere:
 .PP
 .RS
 .nf
-jfcrypt --verify backup.tar.jfc
+jfcrypt verify backup.tar.jfc
 .fi
 .RE
 .PP
@@ -274,9 +251,9 @@ Generate a hybrid keypair and encrypt to it:
 .PP
 .RS
 .nf
-jfcrypt --keygen backup
-jfcrypt -e --pubkey=backup.pub data.tar
-jfcrypt -d --privkey=backup.key data.tar.jfc
+jfcrypt keygen backup
+jfcrypt encrypt --pubkey=backup.pub data.tar
+jfcrypt decrypt --privkey=backup.key data.tar.jfc
 .fi
 .RE
 .PP
@@ -284,7 +261,7 @@ Stream over a pipe with ASCII armor:
 .PP
 .RS
 .nf
-tar c dir | jfcrypt -a -e > dir.tar.jfc
+tar c dir | jfcrypt -a encrypt > dir.tar.jfc
 .fi
 .RE
 .PP
@@ -292,7 +269,7 @@ Low-memory Argon2 on a small VM:
 .PP
 .RS
 .nf
-jfcrypt -e --memory=auto backup.tar
+jfcrypt encrypt --memory=auto backup.tar
 .fi
 .RE
 .SH ENVIRONMENT
@@ -370,7 +347,7 @@ later segments and the final marker are checked. A truncated file can thus
 produce a plaintext prefix even though jfcrypt exits nonzero. Failed file
 outputs are deleted, but stdout cannot be recalled. When whole-file
 completeness is required before processing, run
-.BR \-\-verify
+.B verify
 successfully first and do not replace the file between passes.
 .IP \(bu 2
 jfcrypt warns (on stderr) when a keyfile or private key file is group- or
@@ -402,7 +379,7 @@ authentication. Attached containers are always verified before decryption.
 Standalone public verification is only a precheck, not a bound restore.
 Legacy unsigned/AEAD operations reject detached-signature requirements and
 offline signer options instead of silently ignoring them. Detached public
-verification uses --verify SIGNATURE DATA.
+verification uses verify SIGNATURE DATA.
 .IP \(bu 2
 The ml-dsa provider has passed NIST vectors and OpenSSL interoperability tests
 but has not received an independent cryptographic audit; see docs/SIGNATURES.md.

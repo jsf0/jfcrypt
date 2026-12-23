@@ -36,7 +36,7 @@ fn run(dir: &Path, args: &[&str]) -> std::process::Output {
 #[test]
 fn signing_keygen_creates_standard_owner_only_keys() {
     let (_tmp, dir) = temp();
-    let output = run(&dir, &["--signing-keygen", "signer", "--no-passphrase"]);
+    let output = run(&dir, &["keygen", "--signing", "signer", "--no-passphrase"]);
     assert!(
         output.status.success(),
         "{}",
@@ -76,7 +76,8 @@ fn signing_keygen_passphrase_fd_round_trip() {
     let mut child = command(
         &dir,
         &[
-            "--signing-keygen",
+            "keygen",
+            "--signing",
             "encrypted",
             "-m=1M",
             "-i=1",
@@ -114,7 +115,7 @@ fn signing_keygen_passphrase_fd_round_trip() {
 fn signing_keygen_preserves_preexisting_files_and_symlinks() {
     let (_tmp, dir) = temp();
     fs::write(dir.join("signer.key"), b"private sentinel").unwrap();
-    let output = run(&dir, &["--signing-keygen", "signer", "--no-passphrase"]);
+    let output = run(&dir, &["keygen", "--signing", "signer", "--no-passphrase"]);
     assert!(!output.status.success());
     assert_eq!(
         fs::read(dir.join("signer.key")).unwrap(),
@@ -124,7 +125,7 @@ fn signing_keygen_preserves_preexisting_files_and_symlinks() {
 
     fs::remove_file(dir.join("signer.key")).unwrap();
     fs::write(dir.join("signer.pub"), b"public sentinel").unwrap();
-    let output = run(&dir, &["--signing-keygen", "signer", "--no-passphrase"]);
+    let output = run(&dir, &["keygen", "--signing", "signer", "--no-passphrase"]);
     assert!(!output.status.success());
     assert_eq!(
         fs::read(dir.join("signer.pub")).unwrap(),
@@ -138,7 +139,7 @@ fn signing_keygen_preserves_preexisting_files_and_symlinks() {
         fs::remove_file(dir.join("signer.pub")).unwrap();
         fs::write(dir.join("target.key"), b"symlink target").unwrap();
         symlink("target.key", dir.join("signer.key")).unwrap();
-        let output = run(&dir, &["--signing-keygen", "signer", "--no-passphrase"]);
+        let output = run(&dir, &["keygen", "--signing", "signer", "--no-passphrase"]);
         assert!(!output.status.success());
         assert_eq!(fs::read(dir.join("target.key")).unwrap(), b"symlink target");
         assert!(!dir.join("signer.pub").exists());
@@ -150,7 +151,7 @@ fn concurrent_signing_keygen_preserves_one_complete_pair() {
     let (_tmp, dir) = temp();
     let children: Vec<std::process::Child> = (0..6)
         .map(|_| {
-            command(&dir, &["--signing-keygen", "raced", "--no-passphrase"])
+            command(&dir, &["keygen", "--signing", "raced", "--no-passphrase"])
                 .spawn()
                 .unwrap()
         })
@@ -179,10 +180,14 @@ fn setup_ciphertext_and_signing_key(dir: &Path) {
         (0..100_000).map(|i| (i % 251) as u8).collect::<Vec<u8>>(),
     )
     .unwrap();
-    assert!(run(dir, &["-e", "-k=k.key", "data.bin"]).status.success());
-    assert!(run(dir, &["--signing-keygen", "signer", "--no-passphrase"])
+    assert!(run(dir, &["encrypt", "-k=k.key", "data.bin"])
         .status
         .success());
+    assert!(
+        run(dir, &["keygen", "--signing", "signer", "--no-passphrase"])
+            .status
+            .success()
+    );
 }
 
 fn assert_detached_verifies(dir: &Path, signature_path: &Path, armored: bool) {
@@ -205,7 +210,12 @@ fn detach_sign_binary_and_armored() {
     setup_ciphertext_and_signing_key(&dir);
     let output = run(
         &dir,
-        &["--detach-sign", "data.bin.jfc", "--signing-key=signer.key"],
+        &[
+            "sign",
+            "--detach",
+            "data.bin.jfc",
+            "--signing-key=signer.key",
+        ],
     );
     assert!(
         output.status.success(),
@@ -217,7 +227,8 @@ fn detach_sign_binary_and_armored() {
     let output = run(
         &dir,
         &[
-            "--detach-sign",
+            "sign",
+            "--detach",
             "data.bin.jfc",
             "--signing-key=signer.key",
             "--signature-output=detached.asc",
@@ -234,7 +245,8 @@ fn detach_sign_binary_and_armored() {
     let output = run(
         &dir,
         &[
-            "--detach-sign",
+            "sign",
+            "--detach",
             "data.bin.jfc",
             "--signing-key=signer.key",
             "--signature-output=short-alias.asc",
@@ -257,7 +269,8 @@ fn detach_sign_rejects_bad_key_and_missing_input_without_partial_output() {
     let output = run(
         &dir,
         &[
-            "--detach-sign",
+            "sign",
+            "--detach",
             "data.bin.jfc",
             "--signing-key=bad.key",
             "--signature-output=bad.sig",
@@ -269,7 +282,8 @@ fn detach_sign_rejects_bad_key_and_missing_input_without_partial_output() {
     let output = run(
         &dir,
         &[
-            "--detach-sign",
+            "sign",
+            "--detach",
             "missing.jfc",
             "--signing-key=signer.key",
             "--signature-output=missing.sig",
@@ -286,7 +300,8 @@ fn detach_sign_wrong_passphrase_leaves_no_signature() {
     let mut child = command(
         &dir,
         &[
-            "--signing-keygen",
+            "keygen",
+            "--signing",
             "encrypted",
             "-m=1M",
             "-i=1",
@@ -307,7 +322,8 @@ fn detach_sign_wrong_passphrase_leaves_no_signature() {
     let mut child = command(
         &dir,
         &[
-            "--detach-sign",
+            "sign",
+            "--detach",
             "data.bin.jfc",
             "--signing-key=encrypted.key",
             "--signature-output=wrong.sig",
@@ -334,7 +350,12 @@ fn detach_sign_refuses_existing_and_symlink_outputs() {
     fs::write(dir.join("data.bin.jfc.sig"), b"sentinel").unwrap();
     let output = run(
         &dir,
-        &["--detach-sign", "data.bin.jfc", "--signing-key=signer.key"],
+        &[
+            "sign",
+            "--detach",
+            "data.bin.jfc",
+            "--signing-key=signer.key",
+        ],
     );
     assert!(!output.status.success());
     assert_eq!(fs::read(dir.join("data.bin.jfc.sig")).unwrap(), b"sentinel");
@@ -347,7 +368,12 @@ fn detach_sign_refuses_existing_and_symlink_outputs() {
         symlink("target.sig", dir.join("data.bin.jfc.sig")).unwrap();
         let output = run(
             &dir,
-            &["--detach-sign", "data.bin.jfc", "--signing-key=signer.key"],
+            &[
+                "sign",
+                "--detach",
+                "data.bin.jfc",
+                "--signing-key=signer.key",
+            ],
         );
         assert!(!output.status.success());
         assert_eq!(
@@ -366,14 +392,20 @@ fn prepare_detached(dir: &Path) {
     setup_ciphertext_and_signing_key(dir);
     assert!(run(
         dir,
-        &["--detach-sign", "data.bin.jfc", "--signing-key=signer.key"]
+        &[
+            "sign",
+            "--detach",
+            "data.bin.jfc",
+            "--signing-key=signer.key"
+        ]
     )
     .status
     .success());
     assert!(run(
         dir,
         &[
-            "--detach-sign",
+            "sign",
+            "--detach",
             "data.bin.jfc",
             "--signing-key=signer.key",
             "--signature-output=detached.asc",
@@ -393,7 +425,8 @@ fn verify_signature_accepts_binary_and_armored_packets() {
         let output = run(
             &dir,
             &[
-                "--verify-signature",
+                "verify",
+                "--signature",
                 signature,
                 "data.bin.jfc",
                 "--verify-key=signer.pub",
@@ -418,7 +451,8 @@ fn verify_signature_requires_pin_and_rejects_wrong_trust_or_key_id() {
     let output = run(
         &dir,
         &[
-            "--verify-signature",
+            "verify",
+            "--signature",
             "data.bin.jfc.sig",
             "data.bin.jfc",
             "--verify-key=signer.pub",
@@ -429,7 +463,8 @@ fn verify_signature_requires_pin_and_rejects_wrong_trust_or_key_id() {
     let output = run(
         &dir,
         &[
-            "--verify-signature",
+            "verify",
+            "--signature",
             "data.bin.jfc.sig",
             "data.bin.jfc",
             "--verify-key=signer.pub",
@@ -438,15 +473,18 @@ fn verify_signature_requires_pin_and_rejects_wrong_trust_or_key_id() {
     );
     assert!(!output.status.success());
 
-    assert!(run(&dir, &["--signing-keygen", "other", "--no-passphrase"])
-        .status
-        .success());
+    assert!(
+        run(&dir, &["keygen", "--signing", "other", "--no-passphrase"])
+            .status
+            .success()
+    );
     let other_public = fs::read(dir.join("other.pub")).unwrap();
     let other_pin = signing_fingerprint(&decode_public_key(&other_public).unwrap()).unwrap();
     let output = run(
         &dir,
         &[
-            "--verify-signature",
+            "verify",
+            "--signature",
             "data.bin.jfc.sig",
             "data.bin.jfc",
             "--verify-key=other.pub",
@@ -469,7 +507,8 @@ fn verify_signature_requires_pin_and_rejects_wrong_trust_or_key_id() {
     let output = run(
         &dir,
         &[
-            "--verify-signature",
+            "verify",
+            "--signature",
             "wrong-id.sig",
             "data.bin.jfc",
             "--verify-key=signer.pub",
@@ -522,7 +561,8 @@ fn verify_signature_rejects_wrong_context_and_artifact_mutations() {
         let output = run(
             &dir,
             &[
-                "--verify-signature",
+                "verify",
+                "--signature",
                 signature,
                 data,
                 "--verify-key=signer.pub",
@@ -544,7 +584,8 @@ fn verify_signature_never_creates_an_output_file() {
     let output = run(
         &dir,
         &[
-            "--verify-signature",
+            "verify",
+            "--signature",
             "data.bin.jfc.sig",
             "data.bin.jfc",
             "--verify-key=signer.pub",
@@ -563,16 +604,19 @@ fn setup_plaintext_and_signing_key(dir: &Path) {
         (0..100_000).map(|i| (i % 251) as u8).collect::<Vec<u8>>(),
     )
     .unwrap();
-    assert!(run(dir, &["--signing-keygen", "signer", "--no-passphrase"])
-        .status
-        .success());
+    assert!(
+        run(dir, &["keygen", "--signing", "signer", "--no-passphrase"])
+            .status
+            .success()
+    );
 }
 
 fn assert_cli_signature(dir: &Path, signature: &str, data: &str) {
     let output = run(
         dir,
         &[
-            "--verify-signature",
+            "verify",
+            "--signature",
             signature,
             data,
             "--verify-key=signer.pub",
@@ -601,7 +645,12 @@ fn encrypt_file_creates_ciphertext_and_signature() {
     setup_plaintext_and_signing_key(&dir);
     let output = run(
         &dir,
-        &["-e", "-k=k.key", "--signing-key=signer.key", "data.bin"],
+        &[
+            "encrypt",
+            "-k=k.key",
+            "--signing-key=signer.key",
+            "data.bin",
+        ],
     );
     assert!(
         output.status.success(),
@@ -614,7 +663,7 @@ fn encrypt_file_creates_ciphertext_and_signature() {
     let output = run(
         &dir,
         &[
-            "-e",
+            "encrypt",
             "-k=k.key",
             "--signing-key=signer.key",
             "--signature-output=empty.sig",
@@ -631,7 +680,7 @@ fn encrypt_file_creates_ciphertext_and_signature() {
     let output = run(
         &dir,
         &[
-            "-e",
+            "encrypt",
             "-k=k.key",
             "--signing-key=signer.key",
             "--signature-output=empty.sig",
@@ -652,7 +701,7 @@ fn encrypt_file_creates_ciphertext_and_signature() {
 fn encrypt_stdout_requires_signature_output_before_reading_plaintext() {
     let (_tmp, dir) = temp();
     setup_plaintext_and_signing_key(&dir);
-    let output = run(&dir, &["-e", "-k=k.key", "--signing-key=signer.key"]);
+    let output = run(&dir, &["encrypt", "-k=k.key", "--signing-key=signer.key"]);
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
 
@@ -660,7 +709,7 @@ fn encrypt_stdout_requires_signature_output_before_reading_plaintext() {
     let output = run(
         &dir,
         &[
-            "-e",
+            "encrypt",
             "-k=k.key",
             "--signing-key=signer.key",
             "--signature-output=existing.sig",
@@ -673,7 +722,7 @@ fn encrypt_stdout_requires_signature_output_before_reading_plaintext() {
     let output = run(
         &dir,
         &[
-            "-e",
+            "encrypt",
             "-k=k.key",
             "--signing-key=signer.key",
             "--signature-output=stdout.sig",
@@ -704,7 +753,7 @@ fn tee_encryption_matches_sign_existing_verification() {
     let output = run(
         &dir,
         &[
-            "-e",
+            "encrypt",
             "-k=k.key",
             "--signing-key=signer.key",
             "--signature-output=multi.sig",
@@ -722,7 +771,8 @@ fn tee_encryption_matches_sign_existing_verification() {
     let output = run(
         &dir,
         &[
-            "--detach-sign",
+            "sign",
+            "--detach",
             "multi.jfc",
             "--signing-key=signer.key",
             "--signature-output=second.sig",
@@ -740,7 +790,7 @@ fn signing_failure_removes_new_ciphertext_and_signature_when_signing_required() 
     let output = run(
         &dir,
         &[
-            "-e",
+            "encrypt",
             "-k=k.key",
             "--signing-key=bad.key",
             "--output=bad.jfc",
@@ -755,7 +805,7 @@ fn signing_failure_removes_new_ciphertext_and_signature_when_signing_required() 
     let output = run(
         &dir,
         &[
-            "-e",
+            "encrypt",
             "-k=k.key",
             "--signing-key=signer.key",
             "--output=post-sign.jfc",
@@ -776,7 +826,12 @@ fn existing_outputs_and_symlinks_fail_before_plaintext_read() {
     fs::write(dir.join("data.bin.jfc.sig"), b"signature sentinel").unwrap();
     let output = run(
         &dir,
-        &["-e", "-k=k.key", "--signing-key=signer.key", "data.bin"],
+        &[
+            "encrypt",
+            "-k=k.key",
+            "--signing-key=signer.key",
+            "data.bin",
+        ],
     );
     assert!(!output.status.success());
     assert!(!dir.join("data.bin.jfc").exists());
@@ -790,7 +845,12 @@ fn existing_outputs_and_symlinks_fail_before_plaintext_read() {
     fs::write(dir.join("data.bin.jfc"), b"ciphertext sentinel").unwrap();
     let output = run(
         &dir,
-        &["-e", "-k=k.key", "--signing-key=signer.key", "data.bin"],
+        &[
+            "encrypt",
+            "-k=k.key",
+            "--signing-key=signer.key",
+            "data.bin",
+        ],
     );
     assert!(!output.status.success());
     assert_eq!(
@@ -807,7 +867,12 @@ fn existing_outputs_and_symlinks_fail_before_plaintext_read() {
         symlink("target.sig", dir.join("data.bin.jfc.sig")).unwrap();
         let output = run(
             &dir,
-            &["-e", "-k=k.key", "--signing-key=signer.key", "data.bin"],
+            &[
+                "encrypt",
+                "-k=k.key",
+                "--signing-key=signer.key",
+                "data.bin",
+            ],
         );
         assert!(!output.status.success());
         assert!(!dir.join("data.bin.jfc").exists());
@@ -824,13 +889,18 @@ fn unsigned_encryption_behavior_is_unchanged() {
     setup_plaintext_and_signing_key(&dir);
     let output = run(
         &dir,
-        &["-e", "-k=k.key", "--output=unsigned.jfc", "data.bin"],
+        &["encrypt", "-k=k.key", "--output=unsigned.jfc", "data.bin"],
     );
     assert!(output.status.success());
     assert!(!dir.join("unsigned.jfc.sig").exists());
     let output = run(
         &dir,
-        &["-d", "-k=k.key", "--output=restored.bin", "unsigned.jfc"],
+        &[
+            "decrypt",
+            "-k=k.key",
+            "--output=restored.bin",
+            "unsigned.jfc",
+        ],
     );
     assert!(output.status.success());
     assert_eq!(
@@ -843,13 +913,13 @@ fn unsigned_encryption_behavior_is_unchanged() {
 fn encrypt_and_sign_supports_passphrase_xwing_and_base64() {
     let (_tmp, dir) = temp();
     setup_plaintext_and_signing_key(&dir);
-    assert!(run(&dir, &["--keygen", "recipient", "--no-passphrase"])
+    assert!(run(&dir, &["keygen", "recipient", "--no-passphrase"])
         .status
         .success());
     let output = run(
         &dir,
         &[
-            "-e",
+            "encrypt",
             "--pubkey=recipient.pub",
             "--signing-key=signer.key",
             "--output=xwing.jfc",
@@ -869,7 +939,7 @@ fn encrypt_and_sign_supports_passphrase_xwing_and_base64() {
     let output = run_with_stdin(
         &dir,
         &[
-            "-e",
+            "encrypt",
             "--signing-key=signer.key",
             "--output=pass.jfc",
             "--signature-output=pass.sig",
@@ -892,7 +962,12 @@ fn prepare_signed_encryption(dir: &Path) {
     setup_plaintext_and_signing_key(dir);
     let output = run(
         dir,
-        &["-e", "-k=k.key", "--signing-key=signer.key", "data.bin"],
+        &[
+            "encrypt",
+            "-k=k.key",
+            "--signing-key=signer.key",
+            "data.bin",
+        ],
     );
     assert!(
         output.status.success(),
@@ -912,7 +987,7 @@ fn required_signature_verifies_before_plaintext_output_created() {
     let output = run(
         &dir,
         &[
-            "-d",
+            "decrypt",
             "-k=k.key",
             "data.bin.jfc",
             "--require-signature",
@@ -928,7 +1003,7 @@ fn required_signature_verifies_before_plaintext_output_created() {
     let output = run(
         &dir,
         &[
-            "-d",
+            "decrypt",
             "-k=k.key",
             "data.bin.jfc",
             "--require-signature",
@@ -969,7 +1044,7 @@ fn required_signature_rejects_stdin_and_stdout() {
     for extra in [[].as_slice(), ["--output=stdin.bin"].as_slice()] {
         let pin_arg = format!("--verify-key-fingerprint={pin}");
         let mut args = vec![
-            "-d",
+            "decrypt",
             "-k=k.key",
             "--require-signature",
             "--signature=data.bin.jfc.sig",
@@ -992,7 +1067,7 @@ fn missing_signature_or_trust_pin_fails_before_private_key_prompt() {
     let output = run(
         &dir,
         &[
-            "-d",
+            "decrypt",
             "--privkey=missing-private.key",
             "--output=must-not-exist.bin",
             "data.bin.jfc",
@@ -1008,7 +1083,7 @@ fn missing_signature_or_trust_pin_fails_before_private_key_prompt() {
     let output = run(
         &dir,
         &[
-            "-d",
+            "decrypt",
             "--privkey=missing-private.key",
             "--output=must-not-exist.bin",
             "data.bin.jfc",
@@ -1025,7 +1100,7 @@ fn missing_signature_or_trust_pin_fails_before_private_key_prompt() {
     let output = run(
         &dir,
         &[
-            "-d",
+            "decrypt",
             "--privkey=missing-private.key",
             "--output=must-not-exist.bin",
             "data.bin.jfc",
@@ -1050,7 +1125,8 @@ fn second_signature_or_gcm_failure_deletes_partial_plaintext() {
     let output = run(
         &dir,
         &[
-            "--detach-sign",
+            "sign",
+            "--detach",
             "gcm-failure.jfc",
             "--signing-key=signer.key",
             "--signature-output=gcm-failure.sig",
@@ -1061,7 +1137,7 @@ fn second_signature_or_gcm_failure_deletes_partial_plaintext() {
     let output = run(
         &dir,
         &[
-            "-d",
+            "decrypt",
             "-k=k.key",
             "gcm-failure.jfc",
             "--require-signature",
@@ -1079,7 +1155,8 @@ fn verify_attached_with_pin(dir: &Path, artifact: &str) -> std::process::Output 
     run(
         dir,
         &[
-            "--verify-signature",
+            "verify",
+            "--signature",
             artifact,
             "--verify-key=signer.pub",
             &format!("--verify-key-fingerprint={}", signing_pin(dir)),
@@ -1093,7 +1170,12 @@ fn sign_defaults_to_signed_and_signed_asc_names() {
     prepare_signed_encryption(&dir);
     let output = run(
         &dir,
-        &["--sign", "data.bin.jfc", "--signing-key=signer.key"],
+        &[
+            "sign",
+            "--attached",
+            "data.bin.jfc",
+            "--signing-key=signer.key",
+        ],
     );
     assert!(
         output.status.success(),
@@ -1107,7 +1189,13 @@ fn sign_defaults_to_signed_and_signed_asc_names() {
 
     let output = run(
         &dir,
-        &["--sign", "data.bin.jfc", "--signing-key=signer.key", "-a"],
+        &[
+            "sign",
+            "--attached",
+            "data.bin.jfc",
+            "--signing-key=signer.key",
+            "-a",
+        ],
     );
     assert!(
         output.status.success(),
@@ -1127,7 +1215,7 @@ fn signed_output_works_during_encryption() {
     let output = run(
         &dir,
         &[
-            "-e",
+            "encrypt",
             "-k=k.key",
             "--signing-key=signer.key",
             "--signed-output=encrypted.signed",
@@ -1146,7 +1234,7 @@ fn signed_output_works_during_encryption() {
     let output = run(
         &dir,
         &[
-            "-d",
+            "decrypt",
             "-k=k.key",
             "encrypted.signed",
             "--verify-key=signer.pub",
@@ -1171,19 +1259,24 @@ fn attached_untrusted_or_bad_signature_fails_before_plaintext_creation() {
     prepare_signed_encryption(&dir);
     assert!(run(
         &dir,
-        &["--sign", "data.bin.jfc", "--signing-key=signer.key"]
+        &[
+            "sign",
+            "--attached",
+            "data.bin.jfc",
+            "--signing-key=signer.key"
+        ]
     )
     .status
     .success());
     assert!(
-        run(&dir, &["--import", "signer.pub", "--jfcrypt-home=ring"])
+        run(&dir, &["import-key", "signer.pub", "--jfcrypt-home=ring"])
             .status
             .success()
     );
     let output = run(
         &dir,
         &[
-            "-d",
+            "decrypt",
             "-k=k.key",
             "data.bin.jfc.signed",
             "--jfcrypt-home=ring",
@@ -1200,7 +1293,7 @@ fn attached_untrusted_or_bad_signature_fails_before_plaintext_creation() {
     let output = run(
         &dir,
         &[
-            "-d",
+            "decrypt",
             "-k=k.key",
             "bad.signed",
             "--verify-key=signer.pub",
@@ -1220,17 +1313,17 @@ fn verify_detached_signature_with_data_uses_keyring() {
         signing_pin(&dir)
     };
     assert!(
-        run(&dir, &["--import", "signer.pub", "--jfcrypt-home=ring"])
+        run(&dir, &["import-key", "signer.pub", "--jfcrypt-home=ring"])
             .status
             .success()
     );
-    assert!(run(&dir, &["--trust-key", &pin, "--jfcrypt-home=ring"])
+    assert!(run(&dir, &["trust-key", &pin, "--jfcrypt-home=ring"])
         .status
         .success());
     let output = run(
         &dir,
         &[
-            "--verify",
+            "verify",
             "data.bin.jfc.sig",
             "data.bin.jfc",
             "--jfcrypt-home=ring",
@@ -1252,21 +1345,26 @@ fn verify_attached_container_uses_keyring() {
     };
     assert!(run(
         &dir,
-        &["--sign", "data.bin.jfc", "--signing-key=signer.key"]
+        &[
+            "sign",
+            "--attached",
+            "data.bin.jfc",
+            "--signing-key=signer.key"
+        ]
     )
     .status
     .success());
     assert!(
-        run(&dir, &["--import", "signer.pub", "--jfcrypt-home=ring"])
+        run(&dir, &["import-key", "signer.pub", "--jfcrypt-home=ring"])
             .status
             .success()
     );
-    assert!(run(&dir, &["--trust-key", &pin, "--jfcrypt-home=ring"])
+    assert!(run(&dir, &["trust-key", &pin, "--jfcrypt-home=ring"])
         .status
         .success());
     let output = run(
         &dir,
-        &["--verify", "data.bin.jfc.signed", "--jfcrypt-home=ring"],
+        &["verify", "data.bin.jfc.signed", "--jfcrypt-home=ring"],
     );
     assert!(
         output.status.success(),
@@ -1279,14 +1377,14 @@ fn verify_attached_container_uses_keyring() {
 fn recognized_signature_input_never_falls_back_to_aead() {
     let (_tmp, dir) = temp();
     prepare_signed_encryption(&dir);
-    let output = run(&dir, &["--verify", "data.bin.jfc.sig", "-k=k.key"]);
+    let output = run(&dir, &["verify", "data.bin.jfc.sig", "-k=k.key"]);
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("DATA"));
 
     let mut bad = fs::read(dir.join("data.bin.jfc.sig")).unwrap();
     bad[100] ^= 1;
     fs::write(dir.join("bad.sig"), bad).unwrap();
-    let output = run(&dir, &["--verify", "bad.sig", "data.bin.jfc", "-k=k.key"]);
+    let output = run(&dir, &["verify", "bad.sig", "data.bin.jfc", "-k=k.key"]);
     assert!(!output.status.success());
 }
 
@@ -1294,7 +1392,7 @@ fn recognized_signature_input_never_falls_back_to_aead() {
 fn legacy_verify_with_decryption_key_is_unchanged() {
     let (_tmp, dir) = temp();
     prepare_signed_encryption(&dir);
-    let output = run(&dir, &["--verify", "data.bin.jfc", "-k=k.key"]);
+    let output = run(&dir, &["verify", "data.bin.jfc", "-k=k.key"]);
     assert!(
         output.status.success(),
         "{}",
@@ -1304,11 +1402,11 @@ fn legacy_verify_with_decryption_key_is_unchanged() {
 }
 
 #[test]
-fn verify_aead_explicit_alias_matches_legacy_behavior() {
+fn verify_aead_explicit_mode_matches_legacy_behavior() {
     let (_tmp, dir) = temp();
     prepare_signed_encryption(&dir);
-    let legacy = run(&dir, &["--verify", "data.bin.jfc", "-k=k.key"]);
-    let explicit = run(&dir, &["--verify-aead", "data.bin.jfc", "-k=k.key"]);
+    let legacy = run(&dir, &["verify", "data.bin.jfc", "-k=k.key"]);
+    let explicit = run(&dir, &["verify", "--aead", "data.bin.jfc", "-k=k.key"]);
     assert_eq!(legacy.status.success(), explicit.status.success());
     assert!(explicit.status.success());
 }
@@ -1319,11 +1417,11 @@ fn verify_rejects_ambiguous_arguments_and_implicit_sibling_signatures() {
     prepare_signed_encryption(&dir);
     let output = run(
         &dir,
-        &["--verify", "data.bin.jfc.sig", "data.bin.jfc", "extra"],
+        &["verify", "data.bin.jfc.sig", "data.bin.jfc", "extra"],
     );
     assert!(!output.status.success());
     // A sibling .sig must not change ordinary single-file AEAD verification.
-    let output = run(&dir, &["--verify", "data.bin.jfc", "-k=k.key"]);
+    let output = run(&dir, &["verify", "data.bin.jfc", "-k=k.key"]);
     assert!(output.status.success());
 }
 
@@ -1334,7 +1432,7 @@ fn standalone_armor_alias_does_not_change_encrypt_armor_semantics() {
     for (name, outer_armor) in [("inner.signed", false), ("both.signed.asc", true)] {
         let output_arg = format!("--signed-output={name}");
         let mut args = vec![
-            "-e",
+            "encrypt",
             "-a",
             "-k=k.key",
             "--signing-key=signer.key",
@@ -1387,7 +1485,12 @@ fn all_success_messages_report_suite_and_full_key_id() {
     prepare_signed_encryption(&dir);
     assert!(run(
         &dir,
-        &["--sign", "data.bin.jfc", "--signing-key=signer.key"]
+        &[
+            "sign",
+            "--attached",
+            "data.bin.jfc",
+            "--signing-key=signer.key"
+        ]
     )
     .status
     .success());
@@ -1396,7 +1499,8 @@ fn all_success_messages_report_suite_and_full_key_id() {
     let attached = run(
         &dir,
         &[
-            "--verify-signature",
+            "verify",
+            "--signature",
             "data.bin.jfc.sig",
             "data.bin.jfc",
             "--verify-key=signer.pub",
@@ -1417,7 +1521,7 @@ fn legacy_decrypt_without_require_signature_is_unchanged() {
     prepare_signed_encryption(&dir);
     let output = run(
         &dir,
-        &["-d", "-k=k.key", "--output=legacy.bin", "data.bin.jfc"],
+        &["decrypt", "-k=k.key", "--output=legacy.bin", "data.bin.jfc"],
     );
     assert!(
         output.status.success(),
@@ -1440,14 +1544,19 @@ fn attached_valid_signature_over_bad_gcm_deletes_partial_plaintext() {
     fs::write(dir.join("attached-gcm.jfc"), ciphertext).unwrap();
     assert!(run(
         &dir,
-        &["--sign", "attached-gcm.jfc", "--signing-key=signer.key",],
+        &[
+            "sign",
+            "--attached",
+            "attached-gcm.jfc",
+            "--signing-key=signer.key",
+        ],
     )
     .status
     .success());
     let output = run(
         &dir,
         &[
-            "-d",
+            "decrypt",
             "-k=k.key",
             "attached-gcm.jfc.signed",
             "--verify-key=signer.pub",
@@ -1466,7 +1575,8 @@ fn attached_output_write_failure_leaves_no_partial_container() {
     let output = run(
         &dir,
         &[
-            "--sign",
+            "sign",
+            "--attached",
             "data.bin.jfc",
             "--signing-key=signer.key",
             "--signed-output=missing-parent/out.signed",
@@ -1480,20 +1590,21 @@ fn attached_output_write_failure_leaves_no_partial_container() {
 fn legacy_verify_rejects_signature_requirements_instead_of_downgrading() {
     let (_tmp, dir) = temp();
     prepare_signed_encryption(&dir);
-    for command in ["--verify", "-V", "--verify-aead"] {
-        let output = run(
-            &dir,
-            &[
-                command,
-                "data.bin.jfc",
-                "-k=k.key",
-                "--require-signature",
-                "--signature=definitely-missing.sig",
-            ],
-        );
+    for mode in [None, Some("--aead")] {
+        let mut args = vec!["verify"];
+        if let Some(mode) = mode {
+            args.push(mode);
+        }
+        args.extend_from_slice(&[
+            "data.bin.jfc",
+            "-k=k.key",
+            "--require-signature",
+            "--signature=definitely-missing.sig",
+        ]);
+        let output = run(&dir, &args);
         assert!(
             !output.status.success(),
-            "{command} silently downgraded an explicit signature requirement to AEAD"
+            "{args:?} silently downgraded an explicit signature requirement to AEAD"
         );
         assert!(!String::from_utf8_lossy(&output.stderr).contains("OK:"));
     }
@@ -1504,20 +1615,22 @@ fn legacy_verify_rejects_offline_signer_options_without_signed_input() {
     let (_tmp, dir) = temp();
     prepare_signed_encryption(&dir);
     let pin = signing_pin(&dir);
-    for command in ["--verify", "-V", "--verify-aead"] {
-        let output = run(
-            &dir,
-            &[
-                command,
-                "data.bin.jfc",
-                "-k=k.key",
-                "--verify-key=signer.pub",
-                &format!("--verify-key-fingerprint={pin}"),
-            ],
-        );
+    let pin_arg = format!("--verify-key-fingerprint={pin}");
+    for mode in [None, Some("--aead")] {
+        let mut args = vec!["verify"];
+        if let Some(mode) = mode {
+            args.push(mode);
+        }
+        args.extend_from_slice(&[
+            "data.bin.jfc",
+            "-k=k.key",
+            "--verify-key=signer.pub",
+            &pin_arg,
+        ]);
+        let output = run(&dir, &args);
         assert!(
             !output.status.success(),
-            "{command} silently ignored offline signer verification options"
+            "{args:?} silently ignored offline signer verification options"
         );
         assert!(!String::from_utf8_lossy(&output.stderr).contains("OK:"));
     }
@@ -1531,7 +1644,7 @@ fn unsigned_decrypt_rejects_offline_signer_options_without_requirement() {
     let output = run(
         &dir,
         &[
-            "-d",
+            "decrypt",
             "data.bin.jfc",
             "-k=k.key",
             "--verify-key=signer.pub",

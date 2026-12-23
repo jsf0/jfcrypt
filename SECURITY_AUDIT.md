@@ -6,7 +6,7 @@
 
 ## Verdict
 
-Two reproducible **Medium** defects were found and fixed: a concurrent-keygen race that could delete the successful invocation's private key, and linear metadata allocation in parallel `--verify` that enabled sparse-file memory exhaustion. Lower-severity private-key zeroization and stale-build weaknesses were also fixed. Dependency floors were raised, security documentation was clarified, and regression/probe coverage was added.
+Two reproducible **Medium** defects were found and fixed: a concurrent-keygen race that could delete the successful invocation's private key, and linear metadata allocation in parallel `verify` that enabled sparse-file memory exhaustion. Lower-severity private-key zeroization and stale-build weaknesses were also fixed. Dependency floors were raised, security documentation was clarified, and regression/probe coverage was added.
 
 After the fixes, there are **no known open Critical, High, or Medium findings in the audited tree**. Residual design limitations are listed below; they are not claimed to be eliminated.
 
@@ -34,7 +34,7 @@ Third-party cryptographic primitive internals, formal side-channel analysis, and
 
 Both key paths were pre-checked with `Path.exists()`, then created with `create_new`. On a private-create error or later public-create error, cleanup unconditionally removed paths. A losing concurrent invocation could therefore unlink a file successfully created by the winner. In particular, a losing process that failed to create the private path could delete the winner's private key; the winner could then exit successfully with only a public key. Subsequent encryption to that public key would be unrecoverable.
 
-**Reproduction:** 40 trials, six concurrent `jfcrypt --keygen --no-passphrase pair` processes per trial. Every trial had one success and five expected collisions; one trial produced a successful invocation with `pair.pub` present but `pair.key` missing.
+**Reproduction:** 40 trials, six concurrent `jfcrypt keygen --no-passphrase pair` processes per trial. Every trial had one success and five expected collisions; one trial produced a successful invocation with `pair.pub` present but `pair.key` missing.
 
 **Fix:** added `write_keypair_files()` with ownership-aware rollback. `write_file_mode()` removes a partial file only after its own `create_new` succeeded. An open collision leaves the existing file untouched. A public-write failure removes only the private half created by the current invocation.
 
@@ -44,7 +44,7 @@ Both key paths were pre-checked with `Path.exists()`, then created with `create_
 
 **Baseline location:** `src/verify.rs`, `segment_table()` and `verify_binary_at()` (baseline lines 80–123 and 215).
 
-Binary `--verify` materialized one `SegmentSpan` per MiB for the entire logical file before authenticating the first segment. Sparse files made this an inexpensive memory-exhaustion input: disk allocation was tiny, while verifier metadata grew linearly with logical size.
+Binary `verify` materialized one `SegmentSpan` per MiB for the entire logical file before authenticating the first segment. Sparse files made this an inexpensive memory-exhaustion input: disk allocation was tiny, while verifier metadata grew linearly with logical size.
 
 **Reproduction:** a 4,398,046,511,243-byte logical input occupied only sixteen 512-byte filesystem blocks. Before the fix, parallel verify peaked at **131,332 KiB RSS**, versus **4,552 KiB** for serial rejection of the same unauthentic input.
 
@@ -93,7 +93,7 @@ The initial `cargo audit` reported four vulnerabilities and three allowed unsoun
 
 These are accepted/documented limitations, not silently ignored findings:
 
-1. **Streaming stdout prefix:** decryption releases each segment after that segment authenticates, before the final segment is known. A later truncation/tag failure exits nonzero but cannot recall stdout. Failed file outputs are deleted. When complete-file verification is required before processing, run `--verify` first and do not replace the file between passes. README and man documentation now state this explicitly.
+1. **Streaming stdout prefix:** decryption releases each segment after that segment authenticates, before the final segment is known. A later truncation/tag failure exits nonzero but cannot recall stdout. Failed file outputs are deleted. When complete-file verification is required before processing, run `verify` first and do not replace the file between passes. README and man documentation now state this explicitly.
 2. **Verify pathname TOCTOU:** binary verification workers reopen the path. Mixed/replaced content is expected to fail authentication, but a successful result is not an immutable attestation about a pathname after the operation. Verify and consume stable files, or otherwise control replacement.
 3. **Argon2 scratch memory:** upstream `rust-argon2` does not zeroize all working memory. Swap/encrypted-swap guidance remains relevant.
 4. **AES-GCM commitment:** raw-key mode does not provide key commitment; this is a theoretical concern with adversarial ciphertexts and is already documented.
@@ -127,14 +127,14 @@ below are new to this follow-up.
 
 ### F5 — Medium — legacy CLI paths silently discarded signature requirements
 
-`--verify` and `--verify-aead` accepted `--require-signature` and
+`verify` and `verify --aead` accepted `--require-signature` and
 `--signature=PATH` but never read them. Ordinary decryption likewise accepted
 `--verify-key` and `--verify-key-fingerprint` without `--require-signature`, then
 performed unsigned decryption. A caller could therefore receive exit status zero
 and an `OK: ... ciphertext authenticated` message while mistakenly believing
 creator authenticity had been required or checked.
 
-**Reproduction:** legacy `--verify` and `--verify-aead` both returned zero with
+**Reproduction:** legacy `verify` and `verify --aead` both returned zero with
 `--require-signature --signature=definitely-missing.sig`; the signature file did
 not exist. Ordinary decrypt with an offline signer key and pin, but without
 `--require-signature`, also returned zero and created plaintext.
@@ -216,8 +216,8 @@ root still failed closed with explicit keyring errors.
 - `make check`: rustfmt and Clippy `--all-targets --locked -- -D warnings` — **pass**
 - `make test` (`cargo test --release --locked`): **177 unit/integration tests plus
   1 doctest passed; 0 failed**. The explicit 1 GiB RSS probe remains the only
-  ignored test. The 40-test signing-CLI suite was rerun after adding the `-V`
-  alias to both downgrade matrices.
+  ignored test. The 40-test signing-CLI suite was rerun after covering automatic
+  and explicit `verify --aead` paths in both downgrade matrices.
 - Versioned signature probes against the staged, stripped binary: **16/16 pass**,
   including armored public/private round trips and all legacy downgrade guards.
 - Historical CLI probes against the release build: **35/35 pass**.

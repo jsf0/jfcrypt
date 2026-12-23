@@ -1,57 +1,145 @@
-# fish completion for jfcrypt
-complete -c jfcrypt -n '__fish_use_subcommand' -l encrypt -s e -d 'Encrypt (file or STDIN)'
-complete -c jfcrypt -n '__fish_use_subcommand' -l decrypt -s d -d 'Decrypt (file or STDIN)'
-complete -c jfcrypt -n '__fish_use_subcommand' -l verify -s V -d 'Verify attached, detached, or legacy AEAD input'
-complete -c jfcrypt -n '__fish_use_subcommand' -l verify-aead -d 'Explicit legacy AEAD verification'
-complete -c jfcrypt -n '__fish_use_subcommand' -l verify-signature -d 'Verify signature'
-complete -c jfcrypt -n '__fish_use_subcommand' -l detach-sign -d 'Create detached ML-DSA signature'
-complete -c jfcrypt -n '__fish_use_subcommand' -l sign -d 'Create attached signed ciphertext'
-complete -c jfcrypt -n '__fish_use_subcommand' -l signing-keygen -d 'Generate standalone ML-DSA keypair'
-complete -c jfcrypt -n '__fish_use_subcommand' -l keyring-keygen -d 'Generate keyring signing key'
-complete -c jfcrypt -n '__fish_use_subcommand' -l generate-key -d 'Alias for keyring-keygen'
-complete -c jfcrypt -n '__fish_use_subcommand' -l import -d 'Import signing key as untrusted' -r
-complete -c jfcrypt -n '__fish_use_subcommand' -l trust-key -d 'Trust signing fingerprint'
-complete -c jfcrypt -n '__fish_use_subcommand' -l untrust-key -d 'Revoke signing trust'
-complete -c jfcrypt -n '__fish_use_subcommand' -l default-key -d 'Set default private signing key'
-complete -c jfcrypt -n '__fish_use_subcommand' -l clear-default-key -d 'Clear default signing-key selection'
-complete -c jfcrypt -n '__fish_use_subcommand' -l list-keys -d 'List signing keys'
-complete -c jfcrypt -n '__fish_use_subcommand' -l list-secret-keys -d 'List private signing fingerprints'
-complete -c jfcrypt -n '__fish_use_subcommand' -l export -d 'Export public signing key'
-complete -c jfcrypt -n '__fish_use_subcommand' -l export-secret-key -d 'Export protected private key'
-complete -c jfcrypt -n '__fish_use_subcommand' -l delete-key -d 'Delete public/trust state'
-complete -c jfcrypt -n '__fish_use_subcommand' -l delete-secret-key -d 'Delete private signing key'
-complete -c jfcrypt -n '__fish_use_subcommand' -l fingerprint -d 'List signing fingerprints'
-complete -c jfcrypt -n '__fish_use_subcommand' -l info -d 'Show header info'
-complete -c jfcrypt -n '__fish_use_subcommand' -l keygen -d 'Generate hybrid keypair'
-complete -c jfcrypt -n '__fish_use_subcommand' -l help -s h -d 'Show help'
-complete -c jfcrypt -n '__fish_use_subcommand' -l version -s v -d 'Show version'
-complete -c jfcrypt -n '__fish_use_subcommand' -l completions -d 'Print shell completions' -xa 'bash zsh fish'
-complete -c jfcrypt -n '__fish_use_subcommand' -l man -d 'Print man page'
+# Print an optspec for argparse to handle cmd's options that are independent of any subcommand.
+function __fish_jfcrypt_global_optspecs
+    string join \n v/version man completions= h/help
+end
 
-complete -c jfcrypt -l base64 -s b -d 'Use base64 encoding'
-complete -c jfcrypt -l armor -s a -d 'Alias for --base64'
-complete -c jfcrypt -l signature-armor -d 'Armor signature or attached envelope'
-complete -c jfcrypt -l no-passphrase -d 'Skip private-key encryption during key generation'
+function __fish_jfcrypt_needs_command
+    # Figure out if the current invocation already has a command.
+    set -l cmd (commandline -opc)
+    set -e cmd[1]
+    argparse -s (__fish_jfcrypt_global_optspecs) -- $cmd 2>/dev/null
+    or return
+    if set -q argv[1]
+        # Also print the command, so this can be used to figure out what it is.
+        echo $argv[1]
+        return 1
+    end
+    return 0
+end
 
-# Option-with-value completions (fish treats =VALUE as arg).
-complete -c jfcrypt -l memory -d 'Argon2 memory cost' -xa 'auto 64M 256M 512M 1G 2G'
-complete -c jfcrypt -s m -d 'Argon2 memory cost' -xa 'auto 64M 256M 512M 1G 2G'
-complete -c jfcrypt -l iterations -d 'Argon2 iterations' -x
-complete -c jfcrypt -s i -d 'Argon2 iterations' -x
-complete -c jfcrypt -l keyfile -d '32-byte keyfile' -r
-complete -c jfcrypt -s k -d '32-byte keyfile' -r
-complete -c jfcrypt -l pubkey -d 'Hybrid public key' -r
-complete -c jfcrypt -l pubkey-fingerprint -d 'Required public key fingerprint (aborts on mismatch)'
-complete -c jfcrypt -l privkey -d 'Hybrid private key' -r
-complete -c jfcrypt -l signing-key -d 'Standalone ML-DSA private key' -r
-complete -c jfcrypt -l local-user -d 'Keyring signing fingerprint' -x
-complete -c jfcrypt -s u -d 'Keyring signing fingerprint' -x
-complete -c jfcrypt -l verify-key -d 'Offline SPKI verification key' -r
-complete -c jfcrypt -l verify-key-fingerprint -d 'Full 128-hex verification pin' -x
-complete -c jfcrypt -l signature-output -d 'Detached signature output' -r
-complete -c jfcrypt -l signed-output -d 'Attached signature output' -r
-complete -c jfcrypt -l require-signature -d 'Require bound detached verification'
-complete -c jfcrypt -l signature -d 'Detached signature for bound restore' -r
-complete -c jfcrypt -l jfcrypt-home -d 'Keyring root' -r
-complete -c jfcrypt -l output -d 'Output file' -r
-complete -c jfcrypt -s o -d 'Output file' -r
+function __fish_jfcrypt_using_subcommand
+    set -l cmd (__fish_jfcrypt_needs_command)
+    test -z "$cmd"
+    and return 1
+    contains -- $cmd[1] $argv
+end
+
+complete -c jfcrypt -n "__fish_jfcrypt_needs_command" -l completions -r -f -a "bash\t''
+zsh\t''
+fish\t''"
+complete -c jfcrypt -n "__fish_jfcrypt_needs_command" -s v -l version
+complete -c jfcrypt -n "__fish_jfcrypt_needs_command" -l man
+complete -c jfcrypt -n "__fish_jfcrypt_needs_command" -s h -l help -d 'Print help'
+complete -c jfcrypt -n "__fish_jfcrypt_needs_command" -f -a "encrypt" -d 'Encrypt a file or STDIN'
+complete -c jfcrypt -n "__fish_jfcrypt_needs_command" -f -a "decrypt" -d 'Decrypt a file or STDIN'
+complete -c jfcrypt -n "__fish_jfcrypt_needs_command" -f -a "verify" -d 'Verify attached, detached, or legacy AEAD input'
+complete -c jfcrypt -n "__fish_jfcrypt_needs_command" -f -a "sign" -d 'Create an attached or detached ML-DSA signature'
+complete -c jfcrypt -n "__fish_jfcrypt_needs_command" -f -a "inspect" -d 'Show encrypted-file header metadata as JSON'
+complete -c jfcrypt -n "__fish_jfcrypt_needs_command" -f -a "keygen" -d 'Generate an encryption or signing key'
+complete -c jfcrypt -n "__fish_jfcrypt_needs_command" -f -a "import-key" -d 'Import a signing key into the local keyring'
+complete -c jfcrypt -n "__fish_jfcrypt_needs_command" -f -a "export-key" -d 'Export a public or protected private signing key'
+complete -c jfcrypt -n "__fish_jfcrypt_needs_command" -f -a "list-keys" -d 'List signing keys and trust'
+complete -c jfcrypt -n "__fish_jfcrypt_needs_command" -f -a "trust-key" -d 'Explicitly trust a signing key'
+complete -c jfcrypt -n "__fish_jfcrypt_needs_command" -f -a "untrust-key" -d 'Revoke local signing-key trust'
+complete -c jfcrypt -n "__fish_jfcrypt_needs_command" -f -a "default-key" -d 'Set the default private signing key'
+complete -c jfcrypt -n "__fish_jfcrypt_needs_command" -f -a "clear-default-key" -d 'Clear the default signing-key selection'
+complete -c jfcrypt -n "__fish_jfcrypt_needs_command" -f -a "delete-key" -d 'Delete public or private signing-key material'
+complete -c jfcrypt -n "__fish_jfcrypt_needs_command" -f -a "help" -d 'Print this message or the help of the given subcommand(s)'
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand encrypt" -s m -l memory -r
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand encrypt" -s i -l iterations -r
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand encrypt" -s k -l keyfile -r
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand encrypt" -l pubkey -r
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand encrypt" -l pubkey-fingerprint -r
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand encrypt" -l privkey -r
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand encrypt" -l passphrase-fd -l pass-fd -r
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand encrypt" -s o -l output -r
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand encrypt" -l signing-key -r
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand encrypt" -s u -l local-user -r
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand encrypt" -l signature-output -r
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand encrypt" -l signed-output -r
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand encrypt" -l jfcrypt-home -r
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand encrypt" -s b -s a -l base64 -l armor
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand encrypt" -l signature-armor
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand encrypt" -s h -l help -d 'Print help'
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand decrypt" -l privkey -r
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand decrypt" -s k -l keyfile -r
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand decrypt" -l passphrase-fd -l pass-fd -r
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand decrypt" -l pubkey -r
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand decrypt" -s o -l output -r
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand decrypt" -l signature -r
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand decrypt" -l verify-key -r
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand decrypt" -l verify-key-fingerprint -r
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand decrypt" -l jfcrypt-home -r
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand decrypt" -l require-signature
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand decrypt" -s h -l help -d 'Print help'
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand verify" -l privkey -r
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand verify" -s k -l keyfile -r
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand verify" -l passphrase-fd -l pass-fd -r
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand verify" -l pubkey -r
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand verify" -s o -l output -r
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand verify" -l verify-key -r
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand verify" -l verify-key-fingerprint -r
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand verify" -l jfcrypt-home -r
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand verify" -l require-signature
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand verify" -l aead
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand verify" -l signature
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand verify" -s h -l help -d 'Print help'
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand sign" -l signing-key -r
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand sign" -s u -l local-user -r
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand sign" -l signature-output -r
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand sign" -l signed-output -r
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand sign" -l passphrase-fd -l pass-fd -r
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand sign" -l jfcrypt-home -r
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand sign" -l attached
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand sign" -l detach
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand sign" -s b -s a -l base64 -l armor
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand sign" -l signature-armor
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand sign" -s h -l help -d 'Print help'
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand inspect" -s h -l help -d 'Print help'
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand keygen" -s m -l memory -r
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand keygen" -s i -l iterations -r
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand keygen" -l passphrase-fd -l pass-fd -r
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand keygen" -l jfcrypt-home -r
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand keygen" -l no-passphrase
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand keygen" -l signing
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand keygen" -l keyring
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand keygen" -s h -l help -d 'Print help'
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand import-key" -s m -l memory -r
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand import-key" -s i -l iterations -r
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand import-key" -l passphrase-fd -l pass-fd -r
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand import-key" -l jfcrypt-home -r
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand import-key" -s h -l help -d 'Print help'
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand export-key" -s o -l output -r
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand export-key" -l jfcrypt-home -r
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand export-key" -s b -s a -l base64 -l armor
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand export-key" -l secret
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand export-key" -s h -l help -d 'Print help'
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand list-keys" -l jfcrypt-home -r
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand list-keys" -l secret
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand list-keys" -s h -l help -d 'Print help'
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand trust-key" -l jfcrypt-home -r
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand trust-key" -s h -l help -d 'Print help'
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand untrust-key" -l jfcrypt-home -r
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand untrust-key" -s h -l help -d 'Print help'
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand default-key" -l jfcrypt-home -r
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand default-key" -s h -l help -d 'Print help'
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand clear-default-key" -l jfcrypt-home -r
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand clear-default-key" -s h -l help -d 'Print help'
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand delete-key" -l jfcrypt-home -r
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand delete-key" -l secret
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand delete-key" -s h -l help -d 'Print help'
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand help; and not __fish_seen_subcommand_from encrypt decrypt verify sign inspect keygen import-key export-key list-keys trust-key untrust-key default-key clear-default-key delete-key help" -f -a "encrypt" -d 'Encrypt a file or STDIN'
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand help; and not __fish_seen_subcommand_from encrypt decrypt verify sign inspect keygen import-key export-key list-keys trust-key untrust-key default-key clear-default-key delete-key help" -f -a "decrypt" -d 'Decrypt a file or STDIN'
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand help; and not __fish_seen_subcommand_from encrypt decrypt verify sign inspect keygen import-key export-key list-keys trust-key untrust-key default-key clear-default-key delete-key help" -f -a "verify" -d 'Verify attached, detached, or legacy AEAD input'
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand help; and not __fish_seen_subcommand_from encrypt decrypt verify sign inspect keygen import-key export-key list-keys trust-key untrust-key default-key clear-default-key delete-key help" -f -a "sign" -d 'Create an attached or detached ML-DSA signature'
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand help; and not __fish_seen_subcommand_from encrypt decrypt verify sign inspect keygen import-key export-key list-keys trust-key untrust-key default-key clear-default-key delete-key help" -f -a "inspect" -d 'Show encrypted-file header metadata as JSON'
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand help; and not __fish_seen_subcommand_from encrypt decrypt verify sign inspect keygen import-key export-key list-keys trust-key untrust-key default-key clear-default-key delete-key help" -f -a "keygen" -d 'Generate an encryption or signing key'
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand help; and not __fish_seen_subcommand_from encrypt decrypt verify sign inspect keygen import-key export-key list-keys trust-key untrust-key default-key clear-default-key delete-key help" -f -a "import-key" -d 'Import a signing key into the local keyring'
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand help; and not __fish_seen_subcommand_from encrypt decrypt verify sign inspect keygen import-key export-key list-keys trust-key untrust-key default-key clear-default-key delete-key help" -f -a "export-key" -d 'Export a public or protected private signing key'
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand help; and not __fish_seen_subcommand_from encrypt decrypt verify sign inspect keygen import-key export-key list-keys trust-key untrust-key default-key clear-default-key delete-key help" -f -a "list-keys" -d 'List signing keys and trust'
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand help; and not __fish_seen_subcommand_from encrypt decrypt verify sign inspect keygen import-key export-key list-keys trust-key untrust-key default-key clear-default-key delete-key help" -f -a "trust-key" -d 'Explicitly trust a signing key'
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand help; and not __fish_seen_subcommand_from encrypt decrypt verify sign inspect keygen import-key export-key list-keys trust-key untrust-key default-key clear-default-key delete-key help" -f -a "untrust-key" -d 'Revoke local signing-key trust'
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand help; and not __fish_seen_subcommand_from encrypt decrypt verify sign inspect keygen import-key export-key list-keys trust-key untrust-key default-key clear-default-key delete-key help" -f -a "default-key" -d 'Set the default private signing key'
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand help; and not __fish_seen_subcommand_from encrypt decrypt verify sign inspect keygen import-key export-key list-keys trust-key untrust-key default-key clear-default-key delete-key help" -f -a "clear-default-key" -d 'Clear the default signing-key selection'
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand help; and not __fish_seen_subcommand_from encrypt decrypt verify sign inspect keygen import-key export-key list-keys trust-key untrust-key default-key clear-default-key delete-key help" -f -a "delete-key" -d 'Delete public or private signing-key material'
+complete -c jfcrypt -n "__fish_jfcrypt_using_subcommand help; and not __fish_seen_subcommand_from encrypt decrypt verify sign inspect keygen import-key export-key list-keys trust-key untrust-key default-key clear-default-key delete-key help" -f -a "help" -d 'Print this message or the help of the given subcommand(s)'

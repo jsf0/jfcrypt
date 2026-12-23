@@ -403,7 +403,7 @@ impl Keyring {
         let (normalized, _) = self.read_public(fingerprint)?;
         if self.configured_default()?.as_deref() == Some(normalized.as_str()) {
             return Err(Error::invalid_keyring(
-                "clear the default with --clear-default-key before deleting its public key",
+                "clear the default with clear-default-key before deleting its public key",
             ));
         }
         let connection = self.connection()?;
@@ -417,7 +417,7 @@ impl Keyring {
             != 0;
         if has_private {
             return Err(Error::invalid_keyring(
-                "private key exists; use --delete-secret-key first",
+                "private key exists; use delete-key --secret first",
             ));
         }
         connection

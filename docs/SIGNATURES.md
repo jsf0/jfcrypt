@@ -210,7 +210,7 @@ and produced `/home/joe/backups/hermes-backup-2026-12-16-091919.tar.gz.jfc`
 (**5,235,251,019 bytes**) plus a **4,705-byte** detached signature. Independent
 production verification reported `OK: ML-DSA-87 signature verified`. The prior
 unsigned production backup also authenticated **4,976 segments /
-5,217,384,870 bytes** through `--verify-aead`, proving legacy readability. The
+5,217,384,870 bytes** through `verify --aead`, proving legacy readability. The
 timer remains enabled. `/home/joe/backups/RESTORE.md` now contains the custody,
 bound-restore, offline-pin, attached, legacy, and rotation procedures.
 
@@ -245,7 +245,7 @@ provider:
 
 - Legacy AEAD verification/decryption now rejects detached-signature requirements
   and offline signer options instead of silently ignoring them. Use
-  `--verify SIGNATURE DATA` for public verification and `--require-signature`
+  `verify SIGNATURE DATA` for public verification and `--require-signature`
   with `--signature=PATH` for bound restore.
 - Native public/private key armor emitted by `-a` exports is now accepted by
   import, offline verification, and standalone signing. Armored private imports
@@ -276,8 +276,8 @@ Setting a default validates that the sealed private blob exists without
 decrypting it:
 
 ```bash
-jfcrypt --default-key FULL_128_HEX_SPKI_SHA512
-jfcrypt --clear-default-key
+jfcrypt default-key FULL_128_HEX_SPKI_SHA512
+jfcrypt clear-default-key
 ```
 
 The first open validates and imports a legacy `public`/`private`/`trust`/`config`

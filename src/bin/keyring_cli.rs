@@ -52,7 +52,7 @@ fn import_key(path: &str, co: &CliOpts, opts: &Options) -> Result<(), Box<dyn st
     if let Ok(public) = signing_cli::decode_public_key_document(&public_candidate) {
         let fingerprint = ring.import_public_der(&encode_public_key(&public)?)?;
         eprintln!("Imported public key: {fingerprint}");
-        eprintln!("Trust: untrusted (use --trust-key to enable verification)");
+        eprintln!("Trust: untrusted (use trust-key to enable verification)");
         return Ok(());
     }
 
@@ -81,7 +81,7 @@ fn import_key(path: &str, co: &CliOpts, opts: &Options) -> Result<(), Box<dyn st
         let fingerprint = ring.import_keypair(&public_der, &sealed)?;
         eprintln!("Imported protected private key: {fingerprint}");
     }
-    eprintln!("Trust: untrusted (use --trust-key to enable verification)");
+    eprintln!("Trust: untrusted (use trust-key to enable verification)");
     Ok(())
 }
 
@@ -105,7 +105,7 @@ fn generate_key(co: &CliOpts, opts: &Options) -> Result<(), Box<dyn std::error::
     let sealed = result?;
     let fingerprint = keyring(co)?.import_keypair(&public_der, &sealed)?;
     eprintln!("Fingerprint: {fingerprint}");
-    eprintln!("Trust: untrusted (use --trust-key to enable verification)");
+    eprintln!("Trust: untrusted (use trust-key to enable verification)");
     Ok(())
 }
 
@@ -128,6 +128,24 @@ fn list_keys(co: &CliOpts, secret_only: bool) -> Result<(), Box<dyn std::error::
     Ok(())
 }
 
+fn display_command(command: &str) -> &str {
+    match command {
+        "--keyring-keygen" | "--generate-key" => "keygen --keyring",
+        "--import" => "import-key",
+        "--trust-key" => "trust-key",
+        "--untrust-key" => "untrust-key",
+        "--list-keys" | "--fingerprint" => "list-keys",
+        "--list-secret-keys" => "list-keys --secret",
+        "--export" => "export-key",
+        "--export-secret-key" => "export-key --secret",
+        "--default-key" => "default-key",
+        "--clear-default-key" => "clear-default-key",
+        "--delete-key" => "delete-key",
+        "--delete-secret-key" => "delete-key --secret",
+        other => other,
+    }
+}
+
 pub(crate) fn run_command(
     command: &str,
     co: &CliOpts,
@@ -136,32 +154,40 @@ pub(crate) fn run_command(
     match command {
         "--keyring-keygen" | "--generate-key" => {
             if !co.positional.is_empty() {
-                return Err(format!("{command} takes no positional arguments").into());
+                return Err(
+                    format!("{} takes no positional arguments", display_command(command)).into(),
+                );
             }
             generate_key(co, opts)
         }
         "--import" => {
             if co.positional.len() != 1 {
-                return Err("--import requires one public or private key path".into());
+                return Err("import-key requires one public or private key path".into());
             }
             import_key(&co.positional[0], co, opts)
         }
         "--trust-key" | "--untrust-key" => {
             if co.positional.len() != 1 {
-                return Err(format!("{command} requires one full fingerprint").into());
+                return Err(
+                    format!("{} requires one full fingerprint", display_command(command)).into(),
+                );
             }
             keyring(co)?.set_trust(&co.positional[0], command == "--trust-key")?;
             Ok(())
         }
         "--list-keys" | "--fingerprint" | "--list-secret-keys" => {
             if !co.positional.is_empty() {
-                return Err(format!("{command} takes no positional arguments").into());
+                return Err(
+                    format!("{} takes no positional arguments", display_command(command)).into(),
+                );
             }
             list_keys(co, command == "--list-secret-keys")
         }
         "--export" | "--export-secret-key" => {
             if co.positional.len() != 1 {
-                return Err(format!("{command} requires one full fingerprint").into());
+                return Err(
+                    format!("{} requires one full fingerprint", display_command(command)).into(),
+                );
             }
             let ring = keyring(co)?;
             if command == "--export" {
@@ -185,21 +211,23 @@ pub(crate) fn run_command(
         }
         "--default-key" => {
             if co.positional.len() != 1 {
-                return Err("--default-key requires one full fingerprint".into());
+                return Err("default-key requires one full fingerprint".into());
             }
             keyring(co)?.set_default(&co.positional[0])?;
             Ok(())
         }
         "--clear-default-key" => {
             if !co.positional.is_empty() {
-                return Err("--clear-default-key takes no positional arguments".into());
+                return Err("clear-default-key takes no positional arguments".into());
             }
             keyring(co)?.clear_default()?;
             Ok(())
         }
         "--delete-key" | "--delete-secret-key" => {
             if co.positional.len() != 1 {
-                return Err(format!("{command} requires one full fingerprint").into());
+                return Err(
+                    format!("{} requires one full fingerprint", display_command(command)).into(),
+                );
             }
             let ring = keyring(co)?;
             if command == "--delete-key" {
@@ -209,7 +237,7 @@ pub(crate) fn run_command(
             }
             Ok(())
         }
-        _ => Err(format!("not a keyring command: {command}").into()),
+        _ => Err(format!("not a keyring command: {}", display_command(command)).into()),
     }
 }
 

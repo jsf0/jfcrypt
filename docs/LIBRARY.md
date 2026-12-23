@@ -55,7 +55,7 @@ private keys should remain owner-only on disk.
 X-Wing public key files contain bare key material. Pin the expected
 128-bit SHA-256 fingerprint so a substituted key fails during construction
 instead of silently encrypting to another key. The fingerprint is the
-`Fingerprint:` value printed by `--keygen`; colons and case are optional.
+`Fingerprint:` value printed by `keygen`; colons and case are optional.
 
 ```rust
 use jfcrypt::KeySource;

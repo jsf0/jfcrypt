@@ -1,73 +1,501 @@
 #compdef jfcrypt
-# zsh completion for jfcrypt
+
+autoload -U is-at-least
 
 _jfcrypt() {
-    local -a commands opts
-    commands=(
-        '--encrypt[Encrypt (file or STDIN)]'
-        '-e[Encrypt (file or STDIN)]'
-        '--decrypt[Decrypt (file or STDIN)]'
-        '-d[Decrypt (file or STDIN)]'
-        '--verify[Verify attached, detached, or legacy AEAD input]'
-        '-V[Verify attached, detached, or legacy AEAD input]'
-        '--verify-aead[Explicit legacy AEAD verification]'
-        '--verify-signature[Verify attached or detached signature]'
-        '--detach-sign[Create detached ML-DSA signature]'
-        '--sign[Create attached signed ciphertext]'
-        '--info[Show header info]'
-        '--keygen[Generate hybrid X25519+ML-KEM-768 keypair]'
-        '--signing-keygen[Generate standalone ML-DSA-87 keypair]'
-        '--keyring-keygen[Generate protected keyring signing key]'
-        '--generate-key[Alias for --keyring-keygen]'
-        '--import[Import a signing key as untrusted]'
-        '--trust-key[Trust a full signing fingerprint]'
-        '--untrust-key[Revoke signing trust]'
-        '--default-key[Set the default private signing key]'
-        '--clear-default-key[Clear the default signing-key selection]'
-        '--list-keys[List signing keys]'
-        '--list-secret-keys[List private signing fingerprints]'
-        '--export[Export public signing key]'
-        '--export-secret-key[Export protected private signing key]'
-        '--delete-key[Delete public/trust state]'
-        '--delete-secret-key[Delete private signing key]'
-        '--fingerprint[List signing fingerprints]'
-        '--help[Show help]'
-        '-h[Show help]'
-        '--version[Show version]'
-        '-v[Show version]'
-    )
-    opts=(
-        '--base64[Use base64 encoding]'
-        '-b[Use base64 encoding]'
-        '--armor[Alias for --base64]'
-        '-a[Alias for --base64]'
-        '--signature-armor[Armor signature or attached envelope]'
-        '--memory=[Argon2 memory cost]:size:(auto 64M 256M 512M 1G 2G)'
-        '-m=[Argon2 memory cost]:size:(auto 64M 256M 512M 1G 2G)'
-        '--iterations=[Argon2 iterations]:n:'
-        '-i=[Argon2 iterations]:n:'
-        '--keyfile=[32-byte keyfile]:file:_files'
-        '-k=[32-byte keyfile]:file:_files'
-        '--pubkey=[Hybrid public key]:file:_files'
-        '--pubkey-fingerprint=[Required public key fingerprint (aborts on mismatch)]'
-        '--privkey=[Hybrid private key]:file:_files'
-        '--signing-key=[Standalone ML-DSA private key]:file:_files'
-        '--local-user=[Keyring signing fingerprint]'
-        '-u=[Keyring signing fingerprint]'
-        '--verify-key=[Offline SPKI verification key]:file:_files'
-        '--verify-key-fingerprint=[Full 128-hex verification pin]'
-        '--signature-output=[Detached signature output]:file:_files'
-        '--signed-output=[Attached signature output]:file:_files'
-        '--require-signature[Require bound detached verification]'
-        '--signature=[Detached signature for bound restore]:file:_files'
-        '--jfcrypt-home=[Keyring root]:directory:_files'
-        '--output=[Output file]:file:_files'
-        '-o=[Output file]:file:_files'
-        '--no-passphrase[Skip private-key encryption during key generation]'
-        '--completions[Print shell completions]:shell:(bash zsh fish)'
-        '--man[Print man page]'
-    )
-    _arguments -s $commands $opts '*:file:_files'
+    typeset -A opt_args
+    typeset -a _arguments_options
+    local ret=1
+
+    if is-at-least 5.2; then
+        _arguments_options=(-s -S -C)
+    else
+        _arguments_options=(-s -C)
+    fi
+
+    local context curcontext="$curcontext" state line
+    _arguments "${_arguments_options[@]}" : \
+'(--man)--completions=[]: :(bash zsh fish)' \
+'-v[]' \
+'--version[]' \
+'(--completions)--man[]' \
+'-h[Print help]' \
+'--help[Print help]' \
+":: :_jfcrypt_commands" \
+"*::: :->jfcrypt" \
+&& ret=0
+    case $state in
+    (jfcrypt)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:jfcrypt-command-$line[1]:"
+        case $line[1] in
+            (encrypt)
+_arguments "${_arguments_options[@]}" : \
+'-m+[]: :_default' \
+'--memory=[]: :_default' \
+'-i+[]: :_default' \
+'--iterations=[]: :_default' \
+'-k+[]: :_default' \
+'--keyfile=[]: :_default' \
+'--pubkey=[]: :_default' \
+'--pubkey-fingerprint=[]: :_default' \
+'--privkey=[]: :_default' \
+'--passphrase-fd=[]: :_default' \
+'--pass-fd=[]: :_default' \
+'-o+[]: :_default' \
+'--output=[]: :_default' \
+'--signing-key=[]: :_default' \
+'-u+[]: :_default' \
+'--local-user=[]: :_default' \
+'--signature-output=[]: :_default' \
+'--signed-output=[]: :_default' \
+'--jfcrypt-home=[]: :_default' \
+'-b[]' \
+'-a[]' \
+'--base64[]' \
+'--armor[]' \
+'--signature-armor[]' \
+'-h[Print help]' \
+'--help[Print help]' \
+'::files:_default' \
+&& ret=0
+;;
+(decrypt)
+_arguments "${_arguments_options[@]}" : \
+'--privkey=[]: :_default' \
+'-k+[]: :_default' \
+'--keyfile=[]: :_default' \
+'--passphrase-fd=[]: :_default' \
+'--pass-fd=[]: :_default' \
+'--pubkey=[]: :_default' \
+'-o+[]: :_default' \
+'--output=[]: :_default' \
+'--signature=[]: :_default' \
+'--verify-key=[]: :_default' \
+'--verify-key-fingerprint=[]: :_default' \
+'--jfcrypt-home=[]: :_default' \
+'--require-signature[]' \
+'-h[Print help]' \
+'--help[Print help]' \
+'::files:_default' \
+&& ret=0
+;;
+(verify)
+_arguments "${_arguments_options[@]}" : \
+'--privkey=[]: :_default' \
+'-k+[]: :_default' \
+'--keyfile=[]: :_default' \
+'--passphrase-fd=[]: :_default' \
+'--pass-fd=[]: :_default' \
+'--pubkey=[]: :_default' \
+'-o+[]: :_default' \
+'--output=[]: :_default' \
+'--verify-key=[]: :_default' \
+'--verify-key-fingerprint=[]: :_default' \
+'--jfcrypt-home=[]: :_default' \
+'--require-signature[]' \
+'--aead[]' \
+'--signature[]' \
+'-h[Print help]' \
+'--help[Print help]' \
+'*::files:_default' \
+&& ret=0
+;;
+(sign)
+_arguments "${_arguments_options[@]}" : \
+'--signing-key=[]: :_default' \
+'-u+[]: :_default' \
+'--local-user=[]: :_default' \
+'--signature-output=[]: :_default' \
+'--signed-output=[]: :_default' \
+'--passphrase-fd=[]: :_default' \
+'--pass-fd=[]: :_default' \
+'--jfcrypt-home=[]: :_default' \
+'--attached[]' \
+'--detach[]' \
+'-b[]' \
+'-a[]' \
+'--base64[]' \
+'--armor[]' \
+'--signature-armor[]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':files:_default' \
+&& ret=0
+;;
+(inspect)
+_arguments "${_arguments_options[@]}" : \
+'-h[Print help]' \
+'--help[Print help]' \
+'::files:_default' \
+&& ret=0
+;;
+(keygen)
+_arguments "${_arguments_options[@]}" : \
+'-m+[]: :_default' \
+'--memory=[]: :_default' \
+'-i+[]: :_default' \
+'--iterations=[]: :_default' \
+'--passphrase-fd=[]: :_default' \
+'--pass-fd=[]: :_default' \
+'--jfcrypt-home=[]: :_default' \
+'--no-passphrase[]' \
+'--signing[]' \
+'--keyring[]' \
+'-h[Print help]' \
+'--help[Print help]' \
+'::files:_default' \
+&& ret=0
+;;
+(import-key)
+_arguments "${_arguments_options[@]}" : \
+'-m+[]: :_default' \
+'--memory=[]: :_default' \
+'-i+[]: :_default' \
+'--iterations=[]: :_default' \
+'--passphrase-fd=[]: :_default' \
+'--pass-fd=[]: :_default' \
+'--jfcrypt-home=[]: :_default' \
+'-h[Print help]' \
+'--help[Print help]' \
+':files:_default' \
+&& ret=0
+;;
+(export-key)
+_arguments "${_arguments_options[@]}" : \
+'-o+[]: :_default' \
+'--output=[]: :_default' \
+'--jfcrypt-home=[]: :_default' \
+'-b[]' \
+'-a[]' \
+'--base64[]' \
+'--armor[]' \
+'--secret[]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':files:_default' \
+&& ret=0
+;;
+(list-keys)
+_arguments "${_arguments_options[@]}" : \
+'--jfcrypt-home=[]: :_default' \
+'--secret[]' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(trust-key)
+_arguments "${_arguments_options[@]}" : \
+'--jfcrypt-home=[]: :_default' \
+'-h[Print help]' \
+'--help[Print help]' \
+':files:_default' \
+&& ret=0
+;;
+(untrust-key)
+_arguments "${_arguments_options[@]}" : \
+'--jfcrypt-home=[]: :_default' \
+'-h[Print help]' \
+'--help[Print help]' \
+':files:_default' \
+&& ret=0
+;;
+(default-key)
+_arguments "${_arguments_options[@]}" : \
+'--jfcrypt-home=[]: :_default' \
+'-h[Print help]' \
+'--help[Print help]' \
+':files:_default' \
+&& ret=0
+;;
+(clear-default-key)
+_arguments "${_arguments_options[@]}" : \
+'--jfcrypt-home=[]: :_default' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(delete-key)
+_arguments "${_arguments_options[@]}" : \
+'--jfcrypt-home=[]: :_default' \
+'--secret[]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':files:_default' \
+&& ret=0
+;;
+(help)
+_arguments "${_arguments_options[@]}" : \
+":: :_jfcrypt__subcmd__help_commands" \
+"*::: :->help" \
+&& ret=0
+
+    case $state in
+    (help)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:jfcrypt-help-command-$line[1]:"
+        case $line[1] in
+            (encrypt)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(decrypt)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(verify)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(sign)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(inspect)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(keygen)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(import-key)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(export-key)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(list-keys)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(trust-key)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(untrust-key)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(default-key)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(clear-default-key)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(delete-key)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(help)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+        esac
+    ;;
+esac
+;;
+        esac
+    ;;
+esac
 }
 
-_jfcrypt "$@"
+(( $+functions[_jfcrypt_commands] )) ||
+_jfcrypt_commands() {
+    local commands; commands=(
+'encrypt:Encrypt a file or STDIN' \
+'decrypt:Decrypt a file or STDIN' \
+'verify:Verify attached, detached, or legacy AEAD input' \
+'sign:Create an attached or detached ML-DSA signature' \
+'inspect:Show encrypted-file header metadata as JSON' \
+'keygen:Generate an encryption or signing key' \
+'import-key:Import a signing key into the local keyring' \
+'export-key:Export a public or protected private signing key' \
+'list-keys:List signing keys and trust' \
+'trust-key:Explicitly trust a signing key' \
+'untrust-key:Revoke local signing-key trust' \
+'default-key:Set the default private signing key' \
+'clear-default-key:Clear the default signing-key selection' \
+'delete-key:Delete public or private signing-key material' \
+'help:Print this message or the help of the given subcommand(s)' \
+    )
+    _describe -t commands 'jfcrypt commands' commands "$@"
+}
+(( $+functions[_jfcrypt__subcmd__clear-default-key_commands] )) ||
+_jfcrypt__subcmd__clear-default-key_commands() {
+    local commands; commands=()
+    _describe -t commands 'jfcrypt clear-default-key commands' commands "$@"
+}
+(( $+functions[_jfcrypt__subcmd__decrypt_commands] )) ||
+_jfcrypt__subcmd__decrypt_commands() {
+    local commands; commands=()
+    _describe -t commands 'jfcrypt decrypt commands' commands "$@"
+}
+(( $+functions[_jfcrypt__subcmd__default-key_commands] )) ||
+_jfcrypt__subcmd__default-key_commands() {
+    local commands; commands=()
+    _describe -t commands 'jfcrypt default-key commands' commands "$@"
+}
+(( $+functions[_jfcrypt__subcmd__delete-key_commands] )) ||
+_jfcrypt__subcmd__delete-key_commands() {
+    local commands; commands=()
+    _describe -t commands 'jfcrypt delete-key commands' commands "$@"
+}
+(( $+functions[_jfcrypt__subcmd__encrypt_commands] )) ||
+_jfcrypt__subcmd__encrypt_commands() {
+    local commands; commands=()
+    _describe -t commands 'jfcrypt encrypt commands' commands "$@"
+}
+(( $+functions[_jfcrypt__subcmd__export-key_commands] )) ||
+_jfcrypt__subcmd__export-key_commands() {
+    local commands; commands=()
+    _describe -t commands 'jfcrypt export-key commands' commands "$@"
+}
+(( $+functions[_jfcrypt__subcmd__help_commands] )) ||
+_jfcrypt__subcmd__help_commands() {
+    local commands; commands=(
+'encrypt:Encrypt a file or STDIN' \
+'decrypt:Decrypt a file or STDIN' \
+'verify:Verify attached, detached, or legacy AEAD input' \
+'sign:Create an attached or detached ML-DSA signature' \
+'inspect:Show encrypted-file header metadata as JSON' \
+'keygen:Generate an encryption or signing key' \
+'import-key:Import a signing key into the local keyring' \
+'export-key:Export a public or protected private signing key' \
+'list-keys:List signing keys and trust' \
+'trust-key:Explicitly trust a signing key' \
+'untrust-key:Revoke local signing-key trust' \
+'default-key:Set the default private signing key' \
+'clear-default-key:Clear the default signing-key selection' \
+'delete-key:Delete public or private signing-key material' \
+'help:Print this message or the help of the given subcommand(s)' \
+    )
+    _describe -t commands 'jfcrypt help commands' commands "$@"
+}
+(( $+functions[_jfcrypt__subcmd__help__subcmd__clear-default-key_commands] )) ||
+_jfcrypt__subcmd__help__subcmd__clear-default-key_commands() {
+    local commands; commands=()
+    _describe -t commands 'jfcrypt help clear-default-key commands' commands "$@"
+}
+(( $+functions[_jfcrypt__subcmd__help__subcmd__decrypt_commands] )) ||
+_jfcrypt__subcmd__help__subcmd__decrypt_commands() {
+    local commands; commands=()
+    _describe -t commands 'jfcrypt help decrypt commands' commands "$@"
+}
+(( $+functions[_jfcrypt__subcmd__help__subcmd__default-key_commands] )) ||
+_jfcrypt__subcmd__help__subcmd__default-key_commands() {
+    local commands; commands=()
+    _describe -t commands 'jfcrypt help default-key commands' commands "$@"
+}
+(( $+functions[_jfcrypt__subcmd__help__subcmd__delete-key_commands] )) ||
+_jfcrypt__subcmd__help__subcmd__delete-key_commands() {
+    local commands; commands=()
+    _describe -t commands 'jfcrypt help delete-key commands' commands "$@"
+}
+(( $+functions[_jfcrypt__subcmd__help__subcmd__encrypt_commands] )) ||
+_jfcrypt__subcmd__help__subcmd__encrypt_commands() {
+    local commands; commands=()
+    _describe -t commands 'jfcrypt help encrypt commands' commands "$@"
+}
+(( $+functions[_jfcrypt__subcmd__help__subcmd__export-key_commands] )) ||
+_jfcrypt__subcmd__help__subcmd__export-key_commands() {
+    local commands; commands=()
+    _describe -t commands 'jfcrypt help export-key commands' commands "$@"
+}
+(( $+functions[_jfcrypt__subcmd__help__subcmd__help_commands] )) ||
+_jfcrypt__subcmd__help__subcmd__help_commands() {
+    local commands; commands=()
+    _describe -t commands 'jfcrypt help help commands' commands "$@"
+}
+(( $+functions[_jfcrypt__subcmd__help__subcmd__import-key_commands] )) ||
+_jfcrypt__subcmd__help__subcmd__import-key_commands() {
+    local commands; commands=()
+    _describe -t commands 'jfcrypt help import-key commands' commands "$@"
+}
+(( $+functions[_jfcrypt__subcmd__help__subcmd__inspect_commands] )) ||
+_jfcrypt__subcmd__help__subcmd__inspect_commands() {
+    local commands; commands=()
+    _describe -t commands 'jfcrypt help inspect commands' commands "$@"
+}
+(( $+functions[_jfcrypt__subcmd__help__subcmd__keygen_commands] )) ||
+_jfcrypt__subcmd__help__subcmd__keygen_commands() {
+    local commands; commands=()
+    _describe -t commands 'jfcrypt help keygen commands' commands "$@"
+}
+(( $+functions[_jfcrypt__subcmd__help__subcmd__list-keys_commands] )) ||
+_jfcrypt__subcmd__help__subcmd__list-keys_commands() {
+    local commands; commands=()
+    _describe -t commands 'jfcrypt help list-keys commands' commands "$@"
+}
+(( $+functions[_jfcrypt__subcmd__help__subcmd__sign_commands] )) ||
+_jfcrypt__subcmd__help__subcmd__sign_commands() {
+    local commands; commands=()
+    _describe -t commands 'jfcrypt help sign commands' commands "$@"
+}
+(( $+functions[_jfcrypt__subcmd__help__subcmd__trust-key_commands] )) ||
+_jfcrypt__subcmd__help__subcmd__trust-key_commands() {
+    local commands; commands=()
+    _describe -t commands 'jfcrypt help trust-key commands' commands "$@"
+}
+(( $+functions[_jfcrypt__subcmd__help__subcmd__untrust-key_commands] )) ||
+_jfcrypt__subcmd__help__subcmd__untrust-key_commands() {
+    local commands; commands=()
+    _describe -t commands 'jfcrypt help untrust-key commands' commands "$@"
+}
+(( $+functions[_jfcrypt__subcmd__help__subcmd__verify_commands] )) ||
+_jfcrypt__subcmd__help__subcmd__verify_commands() {
+    local commands; commands=()
+    _describe -t commands 'jfcrypt help verify commands' commands "$@"
+}
+(( $+functions[_jfcrypt__subcmd__import-key_commands] )) ||
+_jfcrypt__subcmd__import-key_commands() {
+    local commands; commands=()
+    _describe -t commands 'jfcrypt import-key commands' commands "$@"
+}
+(( $+functions[_jfcrypt__subcmd__inspect_commands] )) ||
+_jfcrypt__subcmd__inspect_commands() {
+    local commands; commands=()
+    _describe -t commands 'jfcrypt inspect commands' commands "$@"
+}
+(( $+functions[_jfcrypt__subcmd__keygen_commands] )) ||
+_jfcrypt__subcmd__keygen_commands() {
+    local commands; commands=()
+    _describe -t commands 'jfcrypt keygen commands' commands "$@"
+}
+(( $+functions[_jfcrypt__subcmd__list-keys_commands] )) ||
+_jfcrypt__subcmd__list-keys_commands() {
+    local commands; commands=()
+    _describe -t commands 'jfcrypt list-keys commands' commands "$@"
+}
+(( $+functions[_jfcrypt__subcmd__sign_commands] )) ||
+_jfcrypt__subcmd__sign_commands() {
+    local commands; commands=()
+    _describe -t commands 'jfcrypt sign commands' commands "$@"
+}
+(( $+functions[_jfcrypt__subcmd__trust-key_commands] )) ||
+_jfcrypt__subcmd__trust-key_commands() {
+    local commands; commands=()
+    _describe -t commands 'jfcrypt trust-key commands' commands "$@"
+}
+(( $+functions[_jfcrypt__subcmd__untrust-key_commands] )) ||
+_jfcrypt__subcmd__untrust-key_commands() {
+    local commands; commands=()
+    _describe -t commands 'jfcrypt untrust-key commands' commands "$@"
+}
+(( $+functions[_jfcrypt__subcmd__verify_commands] )) ||
+_jfcrypt__subcmd__verify_commands() {
+    local commands; commands=()
+    _describe -t commands 'jfcrypt verify commands' commands "$@"
+}
+
+if [ "$funcstack[1]" = "_jfcrypt" ]; then
+    _jfcrypt "$@"
+else
+    compdef _jfcrypt jfcrypt
+fi

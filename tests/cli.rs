@@ -31,7 +31,7 @@ fn jfcrypt(dir: &Path, args: &[&str]) -> Command {
 /// producing `name.jfc`.
 fn encrypt_with_pass(dir: &Path, name: &str) {
     std::fs::write(dir.join(name), b"cli test payload\n").unwrap();
-    let st = jfcrypt(dir, &["-e", "-m=64M", name])
+    let st = jfcrypt(dir, &["encrypt", "-m=64M", name])
         .env("JFCRYPT_PASSPHRASE", PASS)
         .status()
         .unwrap();
@@ -84,7 +84,7 @@ fn encrypt_prompt_sigint_leaves_no_output() {
     let child = jfcrypt(
         &dir,
         &[
-            "-e",
+            "encrypt",
             "-m=1M",
             "-i=1",
             "--pass-fd=0",
@@ -105,7 +105,12 @@ fn decrypt_prompt_sigint_leaves_no_output() {
     encrypt_with_pass(&dir, "interrupt.txt");
     let child = jfcrypt(
         &dir,
-        &["-d", "--pass-fd=0", "-o=interrupt.out", "interrupt.txt.jfc"],
+        &[
+            "decrypt",
+            "--pass-fd=0",
+            "-o=interrupt.out",
+            "interrupt.txt.jfc",
+        ],
     )
     .stdin(Stdio::piped())
     .spawn()
@@ -119,11 +124,11 @@ fn encrypt_rejects_extra_input_files_without_output() {
     std::fs::write(dir.join("first.txt"), b"first\n").unwrap();
     std::fs::write(dir.join("second.txt"), b"second\n").unwrap();
     std::fs::write(dir.join("k.key"), [0u8; 32]).unwrap();
-    let output = jfcrypt(&dir, &["-e", "-k=k.key", "first.txt", "second.txt"])
+    let output = jfcrypt(&dir, &["encrypt", "-k=k.key", "first.txt", "second.txt"])
         .output()
         .unwrap();
     assert!(!output.status.success(), "extra input file was ignored");
-    assert!(String::from_utf8_lossy(&output.stderr).contains("at most one input file"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("no more were expected"));
     assert!(!dir.join("first.txt.jfc").exists());
     assert!(!dir.join("second.txt.jfc").exists());
 }
@@ -135,13 +140,13 @@ fn decrypt_rejects_extra_input_files_without_output() {
     std::fs::write(dir.join("second.txt"), b"second\n").unwrap();
     let output = jfcrypt(
         &dir,
-        &["-d", "-o=restored.txt", "first.txt.jfc", "second.txt"],
+        &["decrypt", "-o=restored.txt", "first.txt.jfc", "second.txt"],
     )
     .env("JFCRYPT_PASSPHRASE", PASS)
     .output()
     .unwrap();
     assert!(!output.status.success(), "extra input file was ignored");
-    assert!(String::from_utf8_lossy(&output.stderr).contains("at most one input file"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("no more were expected"));
     assert!(!dir.join("restored.txt").exists());
 }
 
@@ -150,7 +155,7 @@ fn pass_fd_roundtrip() {
     let (_tmp, dir) = temp();
     encrypt_with_pass(&dir, "pf.txt");
     // File-arg mode: stdin is free, so fd 0 can carry the passphrase.
-    let mut child = jfcrypt(&dir, &["-d", "--pass-fd=0", "-o=pf.out", "pf.txt.jfc"])
+    let mut child = jfcrypt(&dir, &["decrypt", "--pass-fd=0", "-o=pf.out", "pf.txt.jfc"])
         .stdin(Stdio::piped())
         .spawn()
         .unwrap();
@@ -176,7 +181,7 @@ fn pass_fd_roundtrip() {
 fn pass_fd_overlong_rejected_and_no_partial_output() {
     let (_tmp, dir) = temp();
     std::fs::write(dir.join("big.txt"), b"data\n").unwrap();
-    let mut child = jfcrypt(&dir, &["-e", "-m=64M", "--pass-fd=0", "big.txt"])
+    let mut child = jfcrypt(&dir, &["encrypt", "-m=64M", "--pass-fd=0", "big.txt"])
         .stdin(Stdio::piped())
         .spawn()
         .unwrap();
@@ -204,7 +209,7 @@ fn pass_fd_cap_boundary_roundtrip() {
     std::fs::write(dir.join("cap.txt"), b"boundary\n").unwrap();
     // Exactly at the cap, EOF-terminated: must be accepted.
     let pass: Vec<u8> = vec![b'k'; 64 * 1024];
-    let mut child = jfcrypt(&dir, &["-e", "-m=64M", "--pass-fd=0", "cap.txt"])
+    let mut child = jfcrypt(&dir, &["encrypt", "-m=64M", "--pass-fd=0", "cap.txt"])
         .stdin(Stdio::piped())
         .spawn()
         .unwrap();
@@ -215,10 +220,13 @@ fn pass_fd_cap_boundary_roundtrip() {
         "64 KiB passphrase must be accepted: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let mut child = jfcrypt(&dir, &["-d", "--pass-fd=0", "-o=cap.out", "cap.txt.jfc"])
-        .stdin(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut child = jfcrypt(
+        &dir,
+        &["decrypt", "--pass-fd=0", "-o=cap.out", "cap.txt.jfc"],
+    )
+    .stdin(Stdio::piped())
+    .spawn()
+    .unwrap();
     let _ = child.stdin.take().unwrap().write_all(&pass);
     let out = child.wait_with_output().unwrap();
     assert!(
@@ -234,7 +242,7 @@ fn pass_fd_takes_priority_over_env() {
     let (_tmp, dir) = temp();
     encrypt_with_pass(&dir, "e.txt");
     // WRONG passphrase via env, CORRECT one via fd: fd must win.
-    let mut child = jfcrypt(&dir, &["-d", "--pass-fd=0", "-o=e.out", "e.txt.jfc"])
+    let mut child = jfcrypt(&dir, &["decrypt", "--pass-fd=0", "-o=e.out", "e.txt.jfc"])
         .env("JFCRYPT_PASSPHRASE", "WRONG-passphrase")
         .stdin(Stdio::piped())
         .spawn()
@@ -264,7 +272,7 @@ fn auto_named_decrypted_output_is_owner_only() {
     encrypt_with_pass(&dir, "p.txt");
     // Remove the original so the auto-named output (p.txt) can be created.
     std::fs::remove_file(dir.join("p.txt")).unwrap();
-    let st = jfcrypt(&dir, &["-d", "p.txt.jfc"])
+    let st = jfcrypt(&dir, &["decrypt", "p.txt.jfc"])
         .env("JFCRYPT_PASSPHRASE", PASS)
         .status()
         .unwrap();
@@ -281,7 +289,7 @@ fn auto_named_decrypted_output_is_owner_only() {
 fn explicit_output_decrypted_output_is_owner_only() {
     let (_tmp, dir) = temp();
     encrypt_with_pass(&dir, "q.txt");
-    let st = jfcrypt(&dir, &["-d", "-o=q.out", "q.txt.jfc"])
+    let st = jfcrypt(&dir, &["decrypt", "-o=q.out", "q.txt.jfc"])
         .env("JFCRYPT_PASSPHRASE", PASS)
         .status()
         .unwrap();
@@ -298,7 +306,7 @@ fn explicit_output_decrypted_output_is_owner_only() {
 /// Generate an unencrypted keypair `name` in `dir`; returns its fingerprint
 /// as printed by --keygen (lowercase, colon-separated).
 fn keygen(dir: &Path, name: &str) -> String {
-    let out = jfcrypt(dir, &["--keygen", "--no-passphrase", name])
+    let out = jfcrypt(dir, &["keygen", "--no-passphrase", name])
         .output()
         .unwrap();
     assert!(
@@ -330,7 +338,7 @@ fn fingerprint_pin_correct_allows_encrypt_and_decrypt() {
     let st = jfcrypt(
         &dir,
         &[
-            "-e",
+            "encrypt",
             "--pubkey=pin.pub",
             &format!("--pubkey-fingerprint={}", fp),
             "data.txt",
@@ -347,7 +355,7 @@ fn fingerprint_pin_correct_allows_encrypt_and_decrypt() {
     let st = jfcrypt(
         &dir,
         &[
-            "-e",
+            "encrypt",
             "--pubkey=pin.pub",
             &format!("--pubkey-fingerprint={}", compact),
             "data.txt",
@@ -360,7 +368,7 @@ fn fingerprint_pin_correct_allows_encrypt_and_decrypt() {
 
     // Round-trip with the (unencrypted) private key.
     std::fs::remove_file(dir.join("data.txt")).unwrap();
-    let st = jfcrypt(&dir, &["-d", "--privkey=pin.key", "data.txt.jfc"])
+    let st = jfcrypt(&dir, &["decrypt", "--privkey=pin.key", "data.txt.jfc"])
         .status()
         .unwrap();
     assert!(st.success(), "decrypt failed");
@@ -378,7 +386,7 @@ fn fingerprint_pin_mismatch_aborts_with_no_output() {
     let out = jfcrypt(
         &dir,
         &[
-            "-e",
+            "encrypt",
             "--pubkey=swap.pub",
             &format!("--pubkey-fingerprint={}", wrong_fingerprint(&fp)),
             "data.txt",
@@ -408,7 +416,7 @@ fn fingerprint_pin_malformed_rejected() {
         let out = jfcrypt(
             &dir,
             &[
-                "-e",
+                "encrypt",
                 "--pubkey=bad.pub",
                 &format!("--pubkey-fingerprint={}", bad),
                 "data.txt",
@@ -436,7 +444,7 @@ fn fingerprint_pin_malformed_rejected() {
 fn fingerprint_pin_requires_pubkey() {
     let (_tmp, dir) = temp();
     std::fs::write(dir.join("data.txt"), b"x\n").unwrap();
-    let out = jfcrypt(&dir, &["-e", "--pubkey-fingerprint=ab", "data.txt"])
+    let out = jfcrypt(&dir, &["encrypt", "--pubkey-fingerprint=ab", "data.txt"])
         .env("JFCRYPT_PASSPHRASE", PASS)
         .output()
         .unwrap();
@@ -454,7 +462,7 @@ fn help_writes_to_stdout() {
     let output = jfcrypt(&dir, &["--help"]).output().unwrap();
     assert!(output.status.success());
     assert!(
-        String::from_utf8_lossy(&output.stdout).contains("USAGE:"),
+        String::from_utf8_lossy(&output.stdout).contains("Usage:"),
         "help was not written to stdout"
     );
     assert!(
@@ -468,8 +476,8 @@ fn help_writes_to_stdout() {
 fn command_help_is_available() {
     let (_tmp, dir) = temp();
     for (args, expected) in [
-        (&["-e", "--help"][..], "jfcrypt --encrypt"),
-        (&["help", "-d"][..], "jfcrypt --decrypt"),
+        (&["encrypt", "--help"][..], "jfcrypt encrypt"),
+        (&["help", "decrypt"][..], "jfcrypt decrypt"),
     ] {
         let output = jfcrypt(&dir, args).output().unwrap();
         assert!(output.status.success(), "command help failed: {args:?}");
@@ -489,7 +497,7 @@ fn separated_long_option_values_are_accepted() {
     let output = jfcrypt(
         &dir,
         &[
-            "-e",
+            "encrypt",
             "--memory",
             "1M",
             "--iterations",
@@ -516,7 +524,16 @@ fn separated_short_option_values_are_accepted() {
     std::fs::write(dir.join("data.txt"), b"separated short options\n").unwrap();
     let output = jfcrypt(
         &dir,
-        &["-e", "-m", "1M", "-i", "1", "-o", "short.jfc", "data.txt"],
+        &[
+            "encrypt",
+            "-m",
+            "1M",
+            "-i",
+            "1",
+            "-o",
+            "short.jfc",
+            "data.txt",
+        ],
     )
     .env("JFCRYPT_PASSPHRASE", PASS)
     .output()
@@ -532,10 +549,10 @@ fn separated_short_option_values_are_accepted() {
 #[test]
 fn missing_option_value_is_rejected() {
     let (_tmp, dir) = temp();
-    let output = jfcrypt(&dir, &["-e", "--output"]).output().unwrap();
+    let output = jfcrypt(&dir, &["encrypt", "--output"]).output().unwrap();
     assert!(!output.status.success());
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains("requires a value"),
+        String::from_utf8_lossy(&output.stderr).contains("a value is required"),
         "unexpected error: {}",
         String::from_utf8_lossy(&output.stderr)
     );
@@ -546,7 +563,7 @@ fn irrelevant_options_are_rejected() {
     let (_tmp, dir) = temp();
     let output = jfcrypt(
         &dir,
-        &["--list-keys", "--jfcrypt-home=ring", "--output=ignored"],
+        &["list-keys", "--jfcrypt-home=ring", "--output=ignored"],
     )
     .output()
     .unwrap();
@@ -555,7 +572,7 @@ fn irrelevant_options_are_rejected() {
         "irrelevant output option was ignored"
     );
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains("cannot be used with --list-keys"),
+        String::from_utf8_lossy(&output.stderr).contains("unexpected argument '--output'"),
         "unexpected error: {}",
         String::from_utf8_lossy(&output.stderr)
     );
@@ -566,12 +583,12 @@ fn irrelevant_options_are_rejected() {
 fn info_rejects_extra_input_files() {
     let (_tmp, dir) = temp();
     encrypt_with_pass(&dir, "info.txt");
-    let output = jfcrypt(&dir, &["--info", "info.txt.jfc", "missing"])
+    let output = jfcrypt(&dir, &["inspect", "info.txt.jfc", "missing"])
         .output()
         .unwrap();
     assert!(!output.status.success(), "extra input file was ignored");
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains("at most one input file"),
+        String::from_utf8_lossy(&output.stderr).contains("no more were expected"),
         "unexpected error: {}",
         String::from_utf8_lossy(&output.stderr)
     );
@@ -580,12 +597,12 @@ fn info_rejects_extra_input_files() {
 #[test]
 fn keygen_rejects_extra_names() {
     let (_tmp, dir) = temp();
-    let output = jfcrypt(&dir, &["--keygen", "--no-passphrase", "one", "two"])
+    let output = jfcrypt(&dir, &["keygen", "--no-passphrase", "one", "two"])
         .output()
         .unwrap();
     assert!(!output.status.success(), "extra key name was ignored");
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains("at most one key name"),
+        String::from_utf8_lossy(&output.stderr).contains("no more were expected"),
         "unexpected error: {}",
         String::from_utf8_lossy(&output.stderr)
     );
@@ -596,12 +613,12 @@ fn keygen_rejects_extra_names() {
 #[test]
 fn list_keys_rejects_extra_operands() {
     let (_tmp, dir) = temp();
-    let output = jfcrypt(&dir, &["--list-keys", "--jfcrypt-home=ring", "extra"])
+    let output = jfcrypt(&dir, &["list-keys", "--jfcrypt-home=ring", "extra"])
         .output()
         .unwrap();
     assert!(!output.status.success(), "extra operand was ignored");
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains("takes no positional arguments"),
+        String::from_utf8_lossy(&output.stderr).contains("unexpected argument 'extra'"),
         "unexpected error: {}",
         String::from_utf8_lossy(&output.stderr)
     );
@@ -612,15 +629,15 @@ fn help_documents_cli_conventions() {
     let (_tmp, dir) = temp();
     let output = jfcrypt(&dir, &["--help"]).output().unwrap();
     let help = String::from_utf8_lossy(&output.stdout);
-    assert!(help.contains("--signing-keygen [name]"));
-    assert!(help.contains("--fingerprint"));
-    assert!(help.contains("--keyring-keygen"));
-    assert!(help.contains("--option VALUE"));
+    assert!(help.contains("keygen"));
+    assert!(help.contains("import-key"));
+    assert!(help.contains("list-keys"));
+    assert!(help.contains("--completions"));
 
     let output = jfcrypt(&dir, &["--man"]).output().unwrap();
     let man = String::from_utf8_lossy(&output.stdout);
-    assert!(man.contains("jfcrypt -e --memory=auto backup.tar"));
-    assert!(!man.contains("jfcrypt --memory=auto -e backup.tar"));
+    assert!(man.contains("jfcrypt encrypt --memory=auto backup.tar"));
+    assert!(!man.contains("jfcrypt --memory=auto encrypt backup.tar"));
 }
 
 #[test]

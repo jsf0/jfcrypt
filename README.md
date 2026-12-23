@@ -22,16 +22,16 @@ staged and packager installs.
 
 ```bash
 # Create backup.tar.jfc
-jfcrypt -e backup.tar
+jfcrypt encrypt backup.tar
 
 # Restore backup.tar
-jfcrypt -d backup.tar.jfc
+jfcrypt decrypt backup.tar.jfc
 
 # Authenticate every segment without writing plaintext
-jfcrypt --verify backup.tar.jfc
+jfcrypt verify backup.tar.jfc
 
 # Inspect encryption metadata
-jfcrypt --info backup.tar.jfc
+jfcrypt inspect backup.tar.jfc
 ```
 
 With a file argument, output is auto-named: encryption appends `.jfc`, and
@@ -40,19 +40,20 @@ decryption strips it. Attached restores also strip `.jfc.signed` or
 jfcrypt reads stdin and writes stdout for piping.
 
 Value options accept both `--option=VALUE` and `--option VALUE`, including the
-short forms (`-o=PATH` and `-o PATH`). The command must be the first argument.
+short forms (`-o=PATH` and `-o PATH`). The verb must be the first argument.
 
-`--verify` can verify a signature or an attached container, and can authenticate
-legacy AEAD input. Use `--verify-aead` to explicitly request AEAD-only
-verification without signature verification.
+`verify` can verify a signature or an attached container, and can authenticate
+legacy AEAD input. Use `verify --aead` to explicitly request AEAD-only
+verification without signature verification, or `verify --signature` to
+require signature verification.
 
 ## Choose a key mode
 
 | Mode | Use it for | Example |
 |---|---|---|
-| Passphrase | Interactive use or scripted backups | `jfcrypt -e backup.tar` |
-| Raw key / keyfile | A pre-shared 32-byte key | `jfcrypt -e --keyfile=raw.key backup.tar` |
-| X-Wing hybrid post-quantum | Public-key encryption with X25519 + ML-KEM-768 | `jfcrypt -e --pubkey=backup.pub backup.tar` |
+| Passphrase | Interactive use or scripted backups | `jfcrypt encrypt backup.tar` |
+| Raw key / keyfile | A pre-shared 32-byte key | `jfcrypt encrypt --keyfile=raw.key backup.tar` |
+| X-Wing hybrid post-quantum | Public-key encryption with X25519 + ML-KEM-768 | `jfcrypt encrypt --pubkey=backup.pub backup.tar` |
 
 A keyfile contains either 32 raw bytes or a base64-encoded 32-byte key. X-Wing
 private keys are passphrase-encrypted by default; `--no-passphrase` disables
@@ -68,22 +69,22 @@ environment-variable exposure.
 
 ```bash
 # Encrypt a tar stream
-tar cf - . | jfcrypt -e > backup.jfc
+tar cf - . | jfcrypt encrypt > backup.jfc
 
 # Decrypt to stdout and extract it
-jfcrypt -d < backup.jfc | tar xf - -C /restore
+jfcrypt decrypt < backup.jfc | tar xf - -C /restore
 ```
 
 ### Encrypt to a pinned X-Wing public key
 
 ```bash
-jfcrypt --keygen backup
+jfcrypt keygen backup
 
-# Replace FINGERPRINT with the value printed by --keygen, verified out-of-band.
-jfcrypt -e --pubkey=backup.pub \
+# Replace FINGERPRINT with the value printed by keygen, verified out-of-band.
+jfcrypt encrypt --pubkey=backup.pub \
   --pubkey-fingerprint=FINGERPRINT backup.tar
 
-jfcrypt -d --privkey=backup.key backup.tar.jfc
+jfcrypt decrypt --privkey=backup.key backup.tar.jfc
 ```
 
 Public key files are unsigned. Always verify the fingerprint independently;
@@ -94,13 +95,13 @@ written. Colons and letter case are optional in the pin.
 
 ```bash
 # Text-safe base64 output (about 33% larger)
-jfcrypt -e --armor backup.tar
+jfcrypt encrypt --armor backup.tar
 
 # Choose Argon2 memory based on available RAM
-jfcrypt -e --memory=auto backup.tar
+jfcrypt encrypt --memory=auto backup.tar
 
 # Read a passphrase from a password manager without putting it in the command line
-pass show backup-key | jfcrypt -e --pass-fd=0 backup.tar
+pass show backup-key | jfcrypt encrypt --pass-fd=0 backup.tar
 ```
 
 For the complete command and option reference, run `jfcrypt --help` or
@@ -121,14 +122,14 @@ For the complete command and option reference, run `jfcrypt --help` or
 
 ML-DSA-87 signing keys are independent of X-Wing encryption keys. Detached
 signatures cover the exact ciphertext bytes; attached containers carry the
-signature with the ciphertext. Use `jfcrypt --keyring-keygen` to generate a
-protected keyring signing key; `--generate-key` remains an alias.
+signature with the ciphertext. Use `jfcrypt keygen --keyring` to generate a
+protected keyring signing key.
 
 ```bash
-jfcrypt --signing-keygen signer
-jfcrypt --detach-sign backup.tar.jfc --signing-key=signer.key
+jfcrypt keygen --signing signer
+jfcrypt sign --detach backup.tar.jfc --signing-key=signer.key
 
-jfcrypt --verify backup.tar.jfc.sig backup.tar.jfc \
+jfcrypt verify backup.tar.jfc.sig backup.tar.jfc \
   --verify-key=signer.pub \
   --verify-key-fingerprint=FULL_128_HEX_SPKI_SHA512
 ```
@@ -150,7 +151,7 @@ restore, trust management, and keyring commands.
 
 Keep secret keys at mode `600`. When decrypting to stdout, a damaged or
 truncated file can produce a plaintext prefix before the final authentication
-check fails; run `--verify` first when whole-file completeness is required
+check fails; run `verify` first when whole-file completeness is required
 before processing.
 
 ## File format

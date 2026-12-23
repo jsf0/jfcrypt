@@ -97,7 +97,7 @@ pub const FINGERPRINT_BYTES: usize = 16;
 
 /// The canonical 128-bit SHA-256 fingerprint of `data`, lowercase hex,
 /// colon-separated (e.g. `35:70:c6:e0:...`). This is the value printed by
-/// `--keygen` and accepted by `--pubkey-fingerprint`.
+/// `keygen` and accepted by `--pubkey-fingerprint`.
 pub fn fingerprint(data: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();

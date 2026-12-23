@@ -38,7 +38,7 @@ fn setup_multi_segment(dir: &Path) -> (PathBuf, PathBuf) {
     let mut v = Vec::with_capacity(3 * 1024 * 1024 + 512 * 1024);
     v.extend((0..3_670_016u32).map(|i| (i % 251) as u8));
     std::fs::write(&pt, &v).unwrap();
-    let st = jfcrypt(dir, &["-e", "-k=k.key", "data.bin"])
+    let st = jfcrypt(dir, &["encrypt", "-k=k.key", "data.bin"])
         .status()
         .unwrap();
     assert!(st.success(), "keyfile encrypt failed");
@@ -80,7 +80,7 @@ fn copy(src: &Path, dst: &Path) {
 /// serial decrypt-to-null verdict. Returns the two verdicts for the
 /// caller's assertion (true = authenticated cleanly).
 fn verdicts(dir: &Path, file: &str, key: &str) -> (bool, bool) {
-    let parallel = jfcrypt(dir, &["--verify", &format!("-k={}", key), file])
+    let parallel = jfcrypt(dir, &["verify", &format!("-k={}", key), file])
         .output()
         .unwrap();
     let p_ok = parallel.status.success();
@@ -89,7 +89,7 @@ fn verdicts(dir: &Path, file: &str, key: &str) -> (bool, bool) {
     let mut serial = Command::new(env!("CARGO_BIN_EXE_jfcrypt"));
     serial
         .current_dir(dir)
-        .args(["-d", &format!("-k={}", key)])
+        .args(["decrypt", &format!("-k={}", key)])
         .env("HOME", dir)
         .env_remove("JFCRYPT_PASSPHRASE")
         .stdin(std::fs::File::open(dir.join(file)).unwrap())
@@ -124,7 +124,7 @@ fn verify_valid_small_file() {
     let (_tmp, dir) = temp();
     std::fs::write(dir.join("k.key"), [7u8; 32]).unwrap();
     std::fs::write(dir.join("s.txt"), b"tiny payload").unwrap();
-    let st = jfcrypt(&dir, &["-e", "-k=k.key", "s.txt"])
+    let st = jfcrypt(&dir, &["encrypt", "-k=k.key", "s.txt"])
         .status()
         .unwrap();
     assert!(st.success());
@@ -217,11 +217,11 @@ fn verify_base64_file_uses_serial_fallback() {
     let key = dir.join("k.key");
     std::fs::write(&key, [9u8; 32]).unwrap();
     std::fs::write(dir.join("b.txt"), b"base64 verify me").unwrap();
-    let st = jfcrypt(&dir, &["-e", "-b", "-k=k.key", "b.txt"])
+    let st = jfcrypt(&dir, &["encrypt", "-b", "-k=k.key", "b.txt"])
         .status()
         .unwrap();
     assert!(st.success());
-    let out = jfcrypt(&dir, &["--verify", "-k=k.key", "b.txt.jfc"])
+    let out = jfcrypt(&dir, &["verify", "-k=k.key", "b.txt.jfc"])
         .output()
         .unwrap();
     assert!(
@@ -233,7 +233,7 @@ fn verify_base64_file_uses_serial_fallback() {
         &dir.join("b.txt.jfc"),
         std::fs::metadata(dir.join("b.txt.jfc")).unwrap().len() as usize / 2,
     );
-    let out = jfcrypt(&dir, &["--verify", "-k=k.key", "b.txt.jfc"])
+    let out = jfcrypt(&dir, &["verify", "-k=k.key", "b.txt.jfc"])
         .output()
         .unwrap();
     assert!(!out.status.success(), "corrupted base64 must fail verify");
@@ -244,14 +244,14 @@ fn verify_stdin_uses_serial_path() {
     let (_tmp, dir) = temp();
     std::fs::write(dir.join("k.key"), [3u8; 32]).unwrap();
     std::fs::write(dir.join("p.txt"), b"stdin payload").unwrap();
-    let st = jfcrypt(&dir, &["-e", "-k=k.key", "p.txt"])
+    let st = jfcrypt(&dir, &["encrypt", "-k=k.key", "p.txt"])
         .status()
         .unwrap();
     assert!(st.success());
 
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_jfcrypt"));
     cmd.current_dir(&dir)
-        .args(["--verify", "-k=k.key"])
+        .args(["verify", "-k=k.key"])
         .env("HOME", &dir)
         .env_remove("JFCRYPT_PASSPHRASE")
         .stdin(std::fs::File::open(dir.join("p.txt.jfc")).unwrap())
@@ -270,7 +270,7 @@ fn verify_stdin_uses_serial_path() {
     std::fs::write(dir.join("bad.jfc"), data).unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_jfcrypt"));
     cmd.current_dir(&dir)
-        .args(["--verify", "-k=k.key"])
+        .args(["verify", "-k=k.key"])
         .env("HOME", &dir)
         .env_remove("JFCRYPT_PASSPHRASE")
         .stdin(std::fs::File::open(dir.join("bad.jfc")).unwrap())
@@ -286,17 +286,17 @@ fn verify_stdin_uses_serial_path() {
 #[test]
 fn verify_with_privkey_roundtrip() {
     let (_tmp, dir) = temp();
-    let out = jfcrypt(&dir, &["--keygen", "--no-passphrase", "v"])
+    let out = jfcrypt(&dir, &["keygen", "--no-passphrase", "v"])
         .output()
         .unwrap();
     assert!(out.status.success(), "keygen failed");
     std::fs::write(dir.join("d.txt"), b"privkey verify payload").unwrap();
-    let st = jfcrypt(&dir, &["-e", "--pubkey=v.pub", "d.txt"])
+    let st = jfcrypt(&dir, &["encrypt", "--pubkey=v.pub", "d.txt"])
         .status()
         .unwrap();
     assert!(st.success());
 
-    let out = jfcrypt(&dir, &["--verify", "--privkey=v.key", "d.txt.jfc"])
+    let out = jfcrypt(&dir, &["verify", "--privkey=v.key", "d.txt.jfc"])
         .output()
         .unwrap();
     assert!(
@@ -316,19 +316,19 @@ fn verify_rejects_inapplicable_flags() {
     let (_tmp, dir) = temp();
     std::fs::write(dir.join("d.txt"), b"x").unwrap();
 
-    // --pubkey with --verify
-    let out = jfcrypt(&dir, &["--verify", "--pubkey=v.pub", "d.txt"])
+    // --pubkey with verify
+    let out = jfcrypt(&dir, &["verify", "--pubkey=v.pub", "d.txt"])
         .output()
         .unwrap();
     assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("cannot be used with --verify"));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("cannot be used with verify"));
 
-    // --output with --verify
-    let out = jfcrypt(&dir, &["--verify", "-o=zzz", "d.txt"])
+    // --output with verify
+    let out = jfcrypt(&dir, &["verify", "-o=zzz", "d.txt"])
         .output()
         .unwrap();
     assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("--output cannot be used with --verify"));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--output cannot be used with verify"));
 }
 
 #[test]
@@ -336,7 +336,7 @@ fn verify_wrong_key_fails() {
     let (_tmp, dir) = temp();
     setup_multi_segment(&dir);
     std::fs::write(dir.join("wrong.key"), [1u8; 32]).unwrap();
-    let out = jfcrypt(&dir, &["--verify", "-k=wrong.key", "data.bin.jfc"])
+    let out = jfcrypt(&dir, &["verify", "-k=wrong.key", "data.bin.jfc"])
         .output()
         .unwrap();
     assert!(!out.status.success(), "wrong key must fail verify");

@@ -41,7 +41,7 @@ pub enum Error {
     #[error("jfcrypt: key encapsulation failed{}", fmt_msg(.0))]
     KemFailed(String),
     /// A user-supplied fingerprint pin could not be parsed (fail closed).
-    #[error("jfcrypt: malformed fingerprint{}: expected 32 hex digits (16 bytes), optional ':' separators; e.g. the 'Fingerprint:' value printed by --keygen", fmt_msg(.0))]
+    #[error("jfcrypt: malformed fingerprint{}: expected 32 hex digits (16 bytes), optional ':' separators; e.g. the 'Fingerprint:' value printed by keygen", fmt_msg(.0))]
     MalformedFingerprint(String),
     /// The loaded key's fingerprint does not match the pinned expectation;
     /// no ciphertext may be produced for it.
