@@ -29,6 +29,7 @@ pub mod decrypt;
 pub mod encrypt;
 pub mod errors;
 pub mod header;
+pub mod identity;
 pub mod keyring;
 pub mod keysource;
 pub mod signature_format;
@@ -41,6 +42,9 @@ pub use decrypt::{decrypt, DecryptingReader};
 pub use encrypt::{encrypt, EncryptingWriter};
 pub use errors::{Error, Result};
 pub use header::{parse_header, write_header, Format, Header, KdfParams};
+pub use identity::{
+    compute_identity_fingerprint, normalize_identity_fingerprint, Identity, PublicIdentity,
+};
 pub use keysource::{
     fingerprint, key_from_keyfile, key_from_passphrase, key_from_raw_bytes,
     key_from_xwing_private_key, key_from_xwing_public_key, normalize_fingerprint,

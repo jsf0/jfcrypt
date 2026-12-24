@@ -41,6 +41,7 @@ _arguments "${_arguments_options[@]}" : \
 '--pubkey=[]: :_default' \
 '--pubkey-fingerprint=[]: :_default' \
 '--privkey=[]: :_default' \
+'--recipient=[]: :_default' \
 '--passphrase-fd=[]: :_default' \
 '--pass-fd=[]: :_default' \
 '-o+[]: :_default' \
@@ -69,6 +70,8 @@ _arguments "${_arguments_options[@]}" : \
 '--passphrase-fd=[]: :_default' \
 '--pass-fd=[]: :_default' \
 '--pubkey=[]: :_default' \
+'-u+[]: :_default' \
+'--local-user=[]: :_default' \
 '-o+[]: :_default' \
 '--output=[]: :_default' \
 '--signature=[]: :_default' \
@@ -90,6 +93,8 @@ _arguments "${_arguments_options[@]}" : \
 '--passphrase-fd=[]: :_default' \
 '--pass-fd=[]: :_default' \
 '--pubkey=[]: :_default' \
+'-u+[]: :_default' \
+'--local-user=[]: :_default' \
 '-o+[]: :_default' \
 '--output=[]: :_default' \
 '--verify-key=[]: :_default' \
@@ -145,6 +150,7 @@ _arguments "${_arguments_options[@]}" : \
 '--no-passphrase[]' \
 '--signing[]' \
 '--keyring[]' \
+'--encryption[]' \
 '-h[Print help]' \
 '--help[Print help]' \
 '::files:_default' \
@@ -169,10 +175,6 @@ _arguments "${_arguments_options[@]}" : \
 '-o+[]: :_default' \
 '--output=[]: :_default' \
 '--jfcrypt-home=[]: :_default' \
-'-b[]' \
-'-a[]' \
-'--base64[]' \
-'--armor[]' \
 '--secret[]' \
 '-h[Print help]' \
 '--help[Print help]' \
@@ -316,15 +318,15 @@ _jfcrypt_commands() {
 'verify:Verify attached, detached, or legacy AEAD input' \
 'sign:Create an attached or detached ML-DSA signature' \
 'inspect:Show encrypted-file header metadata as JSON' \
-'keygen:Generate an encryption or signing key' \
-'import-key:Import a signing key into the local keyring' \
-'export-key:Export a public or protected private signing key' \
-'list-keys:List signing keys and trust' \
-'trust-key:Explicitly trust a signing key' \
-'untrust-key:Revoke local signing-key trust' \
-'default-key:Set the default private signing key' \
-'clear-default-key:Clear the default signing-key selection' \
-'delete-key:Delete public or private signing-key material' \
+'keygen:Generate an identity (ML-DSA-87 signing + X-Wing encryption keypairs)' \
+'import-key:Import a public or private identity bundle into the local keyring' \
+'export-key:Export a public or protected private identity bundle' \
+'list-keys:List identities and verification trust' \
+'trust-key:Explicitly trust an identity for signature verification' \
+'untrust-key:Revoke local identity verification trust' \
+'default-key:Set the default private identity' \
+'clear-default-key:Clear the default identity selection' \
+'delete-key:Delete public or private identity material' \
 'help:Print this message or the help of the given subcommand(s)' \
     )
     _describe -t commands 'jfcrypt commands' commands "$@"
@@ -367,15 +369,15 @@ _jfcrypt__subcmd__help_commands() {
 'verify:Verify attached, detached, or legacy AEAD input' \
 'sign:Create an attached or detached ML-DSA signature' \
 'inspect:Show encrypted-file header metadata as JSON' \
-'keygen:Generate an encryption or signing key' \
-'import-key:Import a signing key into the local keyring' \
-'export-key:Export a public or protected private signing key' \
-'list-keys:List signing keys and trust' \
-'trust-key:Explicitly trust a signing key' \
-'untrust-key:Revoke local signing-key trust' \
-'default-key:Set the default private signing key' \
-'clear-default-key:Clear the default signing-key selection' \
-'delete-key:Delete public or private signing-key material' \
+'keygen:Generate an identity (ML-DSA-87 signing + X-Wing encryption keypairs)' \
+'import-key:Import a public or private identity bundle into the local keyring' \
+'export-key:Export a public or protected private identity bundle' \
+'list-keys:List identities and verification trust' \
+'trust-key:Explicitly trust an identity for signature verification' \
+'untrust-key:Revoke local identity verification trust' \
+'default-key:Set the default private identity' \
+'clear-default-key:Clear the default identity selection' \
+'delete-key:Delete public or private identity material' \
 'help:Print this message or the help of the given subcommand(s)' \
     )
     _describe -t commands 'jfcrypt help commands' commands "$@"

@@ -149,7 +149,7 @@ _jfcrypt() {
             return 0
             ;;
         jfcrypt__subcmd__decrypt)
-            opts="-k -o -h --privkey --keyfile --pass-fd --passphrase-fd --pubkey --output --require-signature --signature --verify-key --verify-key-fingerprint --jfcrypt-home --allow-unsigned --help"
+            opts="-k -u -o -h --privkey --keyfile --pass-fd --passphrase-fd --pubkey --local-user --output --require-signature --signature --verify-key --verify-key-fingerprint --jfcrypt-home --allow-unsigned --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -176,6 +176,14 @@ _jfcrypt() {
                     return 0
                     ;;
                 --pubkey)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --local-user)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                -u)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
@@ -247,7 +255,7 @@ _jfcrypt() {
             return 0
             ;;
         jfcrypt__subcmd__encrypt)
-            opts="-a -b -m -i -k -o -u -h --armor --base64 --memory --iterations --keyfile --pubkey --pubkey-fingerprint --privkey --pass-fd --passphrase-fd --output --signing-key --local-user --signature-output --signed-output --signature-armor --jfcrypt-home --help"
+            opts="-a -b -m -i -k -o -u -h --armor --base64 --memory --iterations --keyfile --pubkey --pubkey-fingerprint --privkey --recipient --pass-fd --passphrase-fd --output --signing-key --local-user --signature-output --signed-output --signature-armor --jfcrypt-home --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -286,6 +294,10 @@ _jfcrypt() {
                     return 0
                     ;;
                 --privkey)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --recipient)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
@@ -337,7 +349,7 @@ _jfcrypt() {
             return 0
             ;;
         jfcrypt__subcmd__export__subcmd__key)
-            opts="-a -b -o -h --armor --base64 --output --jfcrypt-home --secret --help"
+            opts="-o -h --output --jfcrypt-home --secret --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -643,7 +655,7 @@ _jfcrypt() {
             return 0
             ;;
         jfcrypt__subcmd__keygen)
-            opts="-m -i -h --memory --iterations --no-passphrase --pass-fd --passphrase-fd --signing --keyring --jfcrypt-home --help"
+            opts="-m -i -h --memory --iterations --no-passphrase --pass-fd --passphrase-fd --signing --keyring --encryption --jfcrypt-home --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -785,7 +797,7 @@ _jfcrypt() {
             return 0
             ;;
         jfcrypt__subcmd__verify)
-            opts="-k -o -h --privkey --keyfile --pass-fd --passphrase-fd --pubkey --output --require-signature --verify-key --verify-key-fingerprint --jfcrypt-home --aead --signature --allow-unsigned --help"
+            opts="-k -u -o -h --privkey --keyfile --pass-fd --passphrase-fd --pubkey --local-user --output --require-signature --verify-key --verify-key-fingerprint --jfcrypt-home --aead --signature --allow-unsigned --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -812,6 +824,14 @@ _jfcrypt() {
                     return 0
                     ;;
                 --pubkey)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --local-user)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                -u)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;

@@ -258,49 +258,47 @@ regressions, and 9,950 exhaustive detached/message/attached single-byte mutation
 cases. Detailed reproductions, scope, advisory triage, and final verification
 evidence are recorded in `SECURITY_AUDIT.md`.
 
-## SQLite keyring storage
+## Identity keyring storage
 
-The local signing keyring now uses `keyring.sqlite` in the selected keyring root.
-The schema stores:
+The local keyring uses `keyring.sqlite` in the selected keyring root. Schema
+version 2 stores whole identities:
 
-- canonical public SPKI DER and full-SPKI SHA-512 identity;
-- independently protected private-key containers as sealed blobs;
-- explicit trusted/untrusted state;
-- default-key configuration and schema/migration metadata.
+- the canonical strict-JSON public identity bundle (ML-DSA-87 signing SPKI and
+  X-Wing public key) plus its domain-separated 128-hex identity fingerprint;
+- signing key ID and compact X-Wing encryption fingerprint indexes used for
+  lookup and conflict detection;
+- an optional independently sealed private identity container;
+- explicit verification trust (`trusted_signing`);
+- default-identity configuration.
 
 Private plaintext is not written to the database or its journals. Public
-listing, public verification, public export, trust updates, default-key updates,
-and sealed private export do not require a private-key passphrase. Only the
-selected private key is decrypted for an operation that needs private material.
-Setting a default validates that the sealed private blob exists without
-decrypting it:
+listing, public verification, public export, trust updates, default-identity
+updates, and sealed private export do not require a private-key passphrase.
+Only the selected private identity is decrypted for an operation that needs
+private material. Setting a default validates that the sealed private blob
+exists without decrypting it:
 
 ```bash
-jfcrypt default-key FULL_128_HEX_SPKI_SHA512
+jfcrypt default-key FULL_128_HEX_IDENTITY_FINGERPRINT
 jfcrypt clear-default-key
 ```
 
-The first open validates and imports a legacy `public`/`private`/`trust`/`config`
-file keyring in one transaction. Protected private containers receive structural
-header, KDF/salt, encoding, and exact seed-stream validation before commit. This
-does not authenticate the container: decryption and private/public identity
-checks still occur when the key is used. Legacy bytes are left unchanged as a
-recovery source. Successful migration sets `legacy-migrated = 1`, after which
-SQLite is authoritative and later changes to legacy files are ignored. Migration
-creates both `migration-complete` and the independent durable sentinel
-`sqlite-keyring-migration-v1`; once either completed-migration guard exists,
-automatic legacy re-import is prohibited. In particular, deleting the database
-and `migration-complete` alone cannot revive revoked trust, deleted private keys,
-or cleared defaults while the durable sentinel remains. A missing database, an
-empty or migration-incomplete replacement, or missing/incomplete migration
-metadata fails closed; restore a valid completed SQLite backup deliberately
-rather than reviving stale trust. To intentionally start over, remove the
-database, both sentinels, and retained legacy state together. Normal key deletion
-commands do not erase the retained legacy recovery copies. Invalid records,
-malformed protected containers, orphans, unsafe permissions, or conflicting key
-material abort migration before commit. Unknown future schema versions fail
-closed.
+The keyring stores public/private identity bundles as a unit. Import validates
+canonical public identity material; private imports decrypt and validate the
+identity before storing the sealed container (raw private identity documents
+are sealed under a passphrase first). On every private load, the decrypted
+identity fingerprint and public bundle must match the stored public identity.
+Signing key ID and X-Wing encryption fingerprint uniqueness prevent the same
+component key from being aliased into another identity. Unknown schema versions
+and old signing-only schema-version-1 databases fail closed; recreate the
+keyring database for the identity schema.
 
-This storage change does not alter signature packets, signature contexts, key
-fingerprints, public/private export formats, or the explicit-trust and bound
-restore protocols.
+First-use initialization retries SQLite busy/locked setup errors within a
+bounded window, and keyring import transactions use `BEGIN IMMEDIATE` so
+concurrent first-use writers serialize instead of racing read-to-write
+transaction upgrades.
+
+This storage change does not alter signature packets, signature contexts, or
+per-key signing fingerprints. The identity fingerprint is an additional binding
+over both public keys; existing per-key signing key IDs remain the values
+embedded in signature packets.

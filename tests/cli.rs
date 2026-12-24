@@ -304,8 +304,8 @@ fn explicit_output_decrypted_output_is_owner_only() {
 
 // --- --pubkey-fingerprint pinning -------------------------------------------
 
-/// Generate an unencrypted keypair `name` in `dir`; returns its fingerprint
-/// as printed by --keygen (lowercase, colon-separated).
+/// Generate an unencrypted identity `name` in `dir`; returns its identity
+/// fingerprint as printed by keygen.
 fn keygen(dir: &Path, name: &str) -> String {
     let out = jfcrypt(dir, &["keygen", "--no-passphrase", name])
         .output()
@@ -318,9 +318,9 @@ fn keygen(dir: &Path, name: &str) -> String {
     let stderr = String::from_utf8_lossy(&out.stderr);
     let line = stderr
         .lines()
-        .find(|l| l.starts_with("Fingerprint: "))
-        .expect("keygen output missing Fingerprint line");
-    line["Fingerprint: ".len()..].trim().to_string()
+        .find(|l| l.starts_with("Identity fingerprint: "))
+        .expect("keygen output missing Identity fingerprint line");
+    line["Identity fingerprint: ".len()..].trim().to_string()
 }
 
 /// A wrong but well-formed fingerprint: flip the first hex digit.
@@ -612,6 +612,56 @@ fn keygen_rejects_extra_names() {
 }
 
 #[test]
+fn standalone_encryption_keygen_round_trips() {
+    let (_tmp, dir) = temp();
+    let output = jfcrypt(&dir, &["keygen", "--encryption", "--no-passphrase", "rawx"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let fingerprint = stderr
+        .lines()
+        .find_map(|line| line.strip_prefix("Fingerprint: "))
+        .expect("standalone keygen fingerprint")
+        .trim()
+        .to_string();
+    std::fs::write(dir.join("raw.txt"), b"standalone raw X-Wing payload\n").unwrap();
+    let encrypted = jfcrypt(
+        &dir,
+        &[
+            "encrypt",
+            "--pubkey=rawx.pub",
+            &format!("--pubkey-fingerprint={fingerprint}"),
+            "raw.txt",
+        ],
+    )
+    .output()
+    .unwrap();
+    assert!(
+        encrypted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&encrypted.stderr)
+    );
+    std::fs::remove_file(dir.join("raw.txt")).unwrap();
+    let decrypted = jfcrypt(&dir, &["decrypt", "--privkey=rawx.key", "raw.txt.jfc"])
+        .output()
+        .unwrap();
+    assert!(
+        decrypted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&decrypted.stderr)
+    );
+    assert_eq!(
+        std::fs::read(dir.join("raw.txt")).unwrap(),
+        b"standalone raw X-Wing payload\n"
+    );
+}
+
+#[test]
 fn list_keys_rejects_extra_operands() {
     let (_tmp, dir) = temp();
     let output = jfcrypt(&dir, &["list-keys", "--jfcrypt-home=ring", "extra"])
@@ -894,7 +944,7 @@ fn empty_default_keyring_directory_preserves_ordinary_legacy_decrypt() {
 }
 
 #[test]
-fn durable_migration_sentinel_enables_signature_required_decrypt() {
+fn legacy_sentinel_alone_does_not_select_keyring() {
     let (_tmp, dir) = temp();
     std::fs::create_dir_all(dir.join(".config/jfcrypt")).unwrap();
     std::fs::write(
@@ -904,20 +954,16 @@ fn durable_migration_sentinel_enables_signature_required_decrypt() {
     .unwrap();
     encrypt_with_pass(&dir, "data.txt");
 
-    let output = jfcrypt(
-        &dir,
-        &["decrypt", "--output=durable-ring.out", "data.txt.jfc"],
-    )
-    .env("JFCRYPT_PASSPHRASE", PASS)
-    .output()
-    .unwrap();
-    assert!(!output.status.success());
-    assert!(!dir.join("durable-ring.out").exists());
+    let output = jfcrypt(&dir, &["decrypt", "--output=ordinary.out", "data.txt.jfc"])
+        .env("JFCRYPT_PASSPHRASE", PASS)
+        .output()
+        .unwrap();
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains("signature"),
-        "unexpected stderr: {}",
+        output.status.success(),
+        "legacy sentinel without keyring database changed decrypt: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+    assert!(dir.join("ordinary.out").exists());
 }
 
 #[test]

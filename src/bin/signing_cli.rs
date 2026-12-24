@@ -3,6 +3,9 @@
 use jfcrypt::armor::{
     armor_decode, armor_encode, ArmorType, StreamingArmorWriter, MAX_ARMORED_PACKET,
 };
+use jfcrypt::identity::{
+    looks_like_private_identity_json, normalize_identity_fingerprint, Identity, PublicIdentity,
+};
 use jfcrypt::keyring::Keyring;
 use jfcrypt::signature_format::{decode_detached_signature, DetachedSignature};
 use jfcrypt::signed_container::{
@@ -10,14 +13,14 @@ use jfcrypt::signed_container::{
     SignedContainerWriter,
 };
 use jfcrypt::signing::{
-    decode_private_key, decode_public_key, decrypt_private_key, encode_private_key,
+    decode_private_key, decode_private_key_owned, decode_public_key, encode_private_key,
     encode_public_key, generate_signing_key, protect_private_key, sign_reader, sign_with_writer,
     signing_fingerprint, signing_key_id, verify_reader, verify_signing_fingerprint,
     verify_with_reader, verifying_key, MlDsaSigningKey, MlDsaVerifyingKey,
 };
 use jfcrypt::{decrypt, Format, KeySource, Options};
 use std::fs;
-use std::io::{Read, Seek, Write};
+use std::io::{Cursor, Read, Seek, Write};
 use std::path::Path;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -131,18 +134,6 @@ pub(crate) fn read_capped_regular_file(
     Ok(data)
 }
 
-pub(crate) fn read_signing_private_document(
-    path: &str,
-    cap: usize,
-) -> Result<Zeroizing<Vec<u8>>, Box<dyn std::error::Error>> {
-    let data = read_capped_regular_file(path, cap)?;
-    if data.starts_with(b"-----BEGIN JFCRYPT PRIVATE KEY-----") {
-        Ok(Zeroizing::new(armor_decode(ArmorType::PrivateKey, &data)?))
-    } else {
-        Ok(data)
-    }
-}
-
 pub(crate) fn load_signing_private_bytes(
     data: Zeroizing<Vec<u8>>,
     passphrase_fd: Option<i32>,
@@ -152,17 +143,30 @@ pub(crate) fn load_signing_private_bytes(
     } else {
         data
     };
+    if looks_like_private_identity_json(&data) {
+        return Ok(Identity::parse_private_document(&data)?.into_signing_key());
+    }
     if data.len() == 54 {
         return decode_private_key(&data)
             .map_err(|error| -> Box<dyn std::error::Error> { Box::new(error) });
     }
     if data.first() != Some(&b'{') {
-        return Err("signing private key is neither 54-byte seed-only PKCS#8 DER nor a jfcrypt key container".into());
+        return Err(
+            "private key is neither an identity bundle, a 54-byte seed-only PKCS#8 signing key, nor a jfcrypt key container"
+                .into(),
+        );
     }
     let mut passphrase = get_passphrase("Enter passphrase for signing key: ", passphrase_fd)?;
-    let result = decrypt_private_key(&data, &passphrase);
+    let mut key_source = KeySource::from_passphrase(&passphrase);
     passphrase.zeroize();
-    result.map_err(|error| -> Box<dyn std::error::Error> { Box::new(error) })
+    let mut plaintext = Zeroizing::new(Vec::new());
+    decrypt(&mut *plaintext, Cursor::new(&*data), &mut key_source)
+        .map_err(|error| format!("failed to decrypt private key: {error}"))?;
+    if looks_like_private_identity_json(&plaintext) {
+        return Ok(Identity::parse_private_document(&plaintext)?.into_signing_key());
+    }
+    decode_private_key_owned(plaintext)
+        .map_err(|error| -> Box<dyn std::error::Error> { Box::new(error) })
 }
 
 pub(crate) fn load_signing_private_key(
@@ -229,20 +233,75 @@ pub(crate) fn run_detach_sign(
     run_detach_sign_with_key(input_path, &signing_key, output_path, armored)
 }
 
-const PUBLIC_KEY_FILE_CAP: usize = 8192;
+const PUBLIC_KEY_FILE_CAP: usize = 16 * 1024;
 
-pub(crate) fn decode_public_key_document(
-    data: &[u8],
-) -> Result<MlDsaVerifyingKey, Box<dyn std::error::Error>> {
-    if data.starts_with(b"-----BEGIN JFCRYPT PUBLIC KEY-----") {
-        let der = armor_decode(ArmorType::PublicKey, data)?;
-        Ok(decode_public_key(&der)?)
-    } else {
-        Ok(decode_public_key(data)?)
+pub(crate) struct LoadedVerifyingKey {
+    public_key: MlDsaVerifyingKey,
+    pin_fingerprint: String,
+    identity: bool,
+}
+
+impl LoadedVerifyingKey {
+    pub(crate) fn into_public_key(self) -> MlDsaVerifyingKey {
+        self.public_key
+    }
+
+    pub(crate) fn verify_pin(&self, pinned: &str) -> Result<(), Box<dyn std::error::Error>> {
+        if self.identity {
+            let expected = normalize_identity_fingerprint(pinned)?;
+            if expected != self.pin_fingerprint {
+                return Err(Box::new(jfcrypt::Error::IdentityFingerprintMismatch {
+                    expected,
+                    actual: self.pin_fingerprint.clone(),
+                }));
+            }
+            Ok(())
+        } else {
+            verify_signing_fingerprint(&self.public_key, pinned)?;
+            Ok(())
+        }
     }
 }
 
-pub(crate) fn load_public_key(path: &str) -> Result<MlDsaVerifyingKey, Box<dyn std::error::Error>> {
+fn trim_ascii_bytes(bytes: &[u8]) -> &[u8] {
+    match (
+        bytes.iter().position(|byte| !byte.is_ascii_whitespace()),
+        bytes.iter().rposition(|byte| !byte.is_ascii_whitespace()),
+    ) {
+        (Some(start), Some(end)) => &bytes[start..=end],
+        _ => &[],
+    }
+}
+
+pub(crate) fn decode_public_key_document(
+    data: &[u8],
+) -> Result<LoadedVerifyingKey, Box<dyn std::error::Error>> {
+    let trimmed = trim_ascii_bytes(data);
+    if trimmed.first() == Some(&b'{') {
+        let public = PublicIdentity::parse(trimmed)?;
+        return Ok(LoadedVerifyingKey {
+            public_key: public.signing_key().clone(),
+            pin_fingerprint: public.fingerprint().to_string(),
+            identity: true,
+        });
+    }
+    let public_key = if data.starts_with(b"-----BEGIN JFCRYPT PUBLIC KEY-----") {
+        let der = armor_decode(ArmorType::PublicKey, data)?;
+        decode_public_key(&der)?
+    } else {
+        decode_public_key(data)?
+    };
+    let pin_fingerprint = signing_fingerprint(&public_key)?;
+    Ok(LoadedVerifyingKey {
+        public_key,
+        pin_fingerprint,
+        identity: false,
+    })
+}
+
+pub(crate) fn load_public_key(
+    path: &str,
+) -> Result<LoadedVerifyingKey, Box<dyn std::error::Error>> {
     let data = read_capped_regular_file(path, PUBLIC_KEY_FILE_CAP)?;
     decode_public_key_document(&data)
 }
@@ -267,8 +326,9 @@ pub(crate) fn load_detached_verification(
 ) -> Result<(DetachedSignature, MlDsaVerifyingKey), Box<dyn std::error::Error>> {
     let packet = load_detached_packet(signature_path)?;
 
-    let public_key = load_public_key(verifying_key_path)?;
-    verify_signing_fingerprint(&public_key, pinned_fingerprint)?;
+    let loaded = load_public_key(verifying_key_path)?;
+    loaded.verify_pin(pinned_fingerprint)?;
+    let public_key = loaded.into_public_key();
     if packet.key_id() != &signing_key_id(&public_key)? {
         return Err("signature packet key ID does not match the pinned verification key".into());
     }
@@ -463,8 +523,9 @@ pub(crate) fn run_verify_attached(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut data = fs::File::open(data_path)?;
     let inspection = inspect_attached(&mut data)?;
-    let public_key = load_public_key(verifying_key_path)?;
-    verify_signing_fingerprint(&public_key, pinned_fingerprint)?;
+    let loaded = load_public_key(verifying_key_path)?;
+    loaded.verify_pin(pinned_fingerprint)?;
+    let public_key = loaded.into_public_key();
     if inspection.packet.key_id() != &signing_key_id(&public_key)? {
         return Err("attached packet key ID does not match the pinned verification key".into());
     }
@@ -498,8 +559,9 @@ pub(crate) fn open_attached_verified(
 ) -> Result<(fs::File, AttachedInspection, MlDsaVerifyingKey), Box<dyn std::error::Error>> {
     let mut data = fs::File::open(data_path)?;
     let inspection = inspect_attached(&mut data)?;
-    let public_key = load_public_key(verifying_key_path)?;
-    verify_signing_fingerprint(&public_key, pinned_fingerprint)?;
+    let loaded = load_public_key(verifying_key_path)?;
+    loaded.verify_pin(pinned_fingerprint)?;
+    let public_key = loaded.into_public_key();
     if inspection.packet.key_id() != &signing_key_id(&public_key)? {
         return Err("attached packet key ID does not match the pinned verification key".into());
     }

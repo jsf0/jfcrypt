@@ -7,7 +7,6 @@
 
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
-use ml_kem::{Encoded, EncodedSizeUser, KemCore, MlKem768};
 use rand::RngCore;
 use std::fs::OpenOptions;
 use std::io::Read;
@@ -47,30 +46,7 @@ impl KeySource {
     }
 
     pub fn from_xwing_public_key(pub_bytes: &[u8]) -> Result<Self> {
-        if pub_bytes.len() != xwing::XWING_PUBLIC_KEY_LEN {
-            return Err(Error::invalid_public_key(format!(
-                "X-Wing public key must be {} bytes, got {}",
-                xwing::XWING_PUBLIC_KEY_LEN,
-                pub_bytes.len()
-            )));
-        }
-
-        // FIPS 203 section 7.2 requires a modulus check in addition to the
-        // encoded-length check. RustCrypto reduces noncanonical 12-bit
-        // coefficients modulo q while decoding, so compare the re-encoding.
-        const MLKEM_ENCAP_KEY_LEN: usize = 1184;
-        let pk_m = &pub_bytes[..MLKEM_ENCAP_KEY_LEN];
-        let encoded: Encoded<<MlKem768 as KemCore>::EncapsulationKey> =
-            Encoded::<<MlKem768 as KemCore>::EncapsulationKey>::try_from(pk_m).map_err(|e| {
-                Error::invalid_public_key(format!("invalid ML-KEM-768 encapsulation key: {e}"))
-            })?;
-        let key = <MlKem768 as KemCore>::EncapsulationKey::from_bytes(&encoded);
-        if key.as_bytes().as_slice() != pk_m {
-            return Err(Error::invalid_public_key(
-                "non-canonical ML-KEM-768 encapsulation key modulus",
-            ));
-        }
-
+        xwing::validate_public_key(pub_bytes)?;
         Ok(KeySource::XWingPublic(Box::new(XWingPublicKey {
             pk: pub_bytes.to_vec(),
         })))

@@ -1,7 +1,8 @@
 # Library API
 
 The Rust crate exposes streaming encryption, decryption, verification, key
-sources, and X-Wing key generation. The CLI uses the same library.
+sources, identity bundles, and X-Wing key generation. The CLI uses the same
+library.
 
 ## Encrypt and decrypt
 
@@ -50,12 +51,56 @@ uses the defaults.
 Public keys can only encrypt; private keys can only decrypt. Keyfiles and
 private keys should remain owner-only on disk.
 
+## Identity bundles
+
+`Identity` holds one ML-DSA-87 signing keypair and one X-Wing encryption
+keypair; `PublicIdentity` is the shareable half. `Identity::generate()`
+generates both keypairs independently. The public bundle is strict JSON; the
+private document is the same shape and is sealed whole in the passphrase
+container.
+
+```rust
+use jfcrypt::identity::{Identity, PublicIdentity};
+use jfcrypt::{encrypt, Format, Options};
+use std::io::Cursor;
+
+fn identity_round_trip(passphrase: &[u8]) -> Result<(), jfcrypt::Error> {
+    let identity = Identity::generate()?;
+    let public_bytes = identity.public().to_json_bytes()?;
+    let public = PublicIdentity::parse(&public_bytes)?;
+    assert_eq!(public.fingerprint(), identity.fingerprint());
+
+    let options = Options {
+        format: Format::Base64,
+        ..Options::default()
+    };
+    let sealed = identity.seal_private(passphrase, Some(&options))?;
+    let opened = Identity::decrypt_private_document(&sealed, passphrase)?;
+
+    let mut encrypt_key = public.encryption_key_source()?;
+    let mut ciphertext = Vec::new();
+    encrypt(&mut ciphertext, Cursor::new(b"payload"), &mut encrypt_key, None)?;
+    let mut decrypt_key = opened.encryption_key_source()?;
+    let mut plaintext = Vec::new();
+    jfcrypt::decrypt(&mut plaintext, Cursor::new(&ciphertext), &mut decrypt_key)?;
+    assert_eq!(plaintext, b"payload");
+    Ok(())
+}
+```
+
+`PublicIdentity` exposes the signing verifying key, encryption public key,
+per-component fingerprints, and `verify_fingerprint(pin)` for the 128-hex
+identity fingerprint. `Identity` exposes the signing key and encryption key
+source. Sealed private documents are validated structurally by
+`Identity::validate_sealed_private` before storage.
+
 ## Fingerprint pinning
 
 X-Wing public key files contain bare key material. Pin the expected
 128-bit SHA-256 fingerprint so a substituted key fails during construction
-instead of silently encrypting to another key. The fingerprint is the
-`Fingerprint:` value printed by `keygen`; colons and case are optional.
+instead of silently encrypting to another key. For identity bundles, pin the
+full 128-hex identity fingerprint instead; it commits to both public keys.
+Colons and case are optional for either format.
 
 ```rust
 use jfcrypt::KeySource;
@@ -69,8 +114,9 @@ fn pinned_public_key(
 ```
 
 The lower-level helpers `fingerprint`, `normalize_fingerprint`, and
-`verify_fingerprint` are also public. Signing fingerprints are a separate,
-full 128-hex SHA-512 value; see [SIGNING.md](SIGNING.md).
+`verify_fingerprint` are also public for bare X-Wing keys. Signing-key and
+identity fingerprints are separate full 128-hex SHA-512 values; see
+[SIGNING.md](SIGNING.md).
 
 ## Streaming
 
@@ -116,6 +162,9 @@ fn verify(path: &Path) -> Result<(), jfcrypt::Error> {
 ```
 
 ## Key generation
+
+`Identity::generate()` is the high-level key generation API. The lower-level
+X-Wing keypair API remains available for callers that need raw key material.
 
 ```rust
 use jfcrypt::generate_key_pair;

@@ -31,6 +31,7 @@ fn all_approved_verbs_and_modes_have_help() {
         &["inspect"],
         &["keygen"],
         &["keygen", "--signing"],
+        &["keygen", "--encryption"],
         &["keygen", "--keyring"],
         &["import-key"],
         &["export-key"],

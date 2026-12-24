@@ -76,11 +76,9 @@ fn standalone_private_key_permissive_mode_warns_on_load_and_import() {
     use std::os::unix::fs::PermissionsExt;
 
     let (_tmp, dir) = temp();
-    assert!(
-        run(&dir, &["keygen", "--signing", "signer", "--no-passphrase"])
-            .status
-            .success()
-    );
+    assert!(run(&dir, &["keygen", "signer", "--no-passphrase"])
+        .status
+        .success());
     fs::set_permissions(dir.join("signer.key"), fs::Permissions::from_mode(0o644)).unwrap();
     fs::write(dir.join("data.bin"), b"payload").unwrap();
     let warning = "jfcrypt: warning: private key file signer.key is group/world-accessible (0644); consider chmod 600";
@@ -1313,23 +1311,55 @@ fn signed_output_works_during_encryption() {
     );
 }
 
+fn prepare_identity_signed(dir: &Path) -> String {
+    fs::write(dir.join("k.key"), [0x42u8; 32]).unwrap();
+    fs::write(
+        dir.join("data.bin"),
+        (0..100_000).map(|i| (i % 251) as u8).collect::<Vec<u8>>(),
+    )
+    .unwrap();
+    let keygen = run(dir, &["keygen", "--no-passphrase", "ident"]);
+    assert!(
+        keygen.status.success(),
+        "{}",
+        String::from_utf8_lossy(&keygen.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&keygen.stderr);
+    let pin = stderr
+        .lines()
+        .find_map(|line| line.strip_prefix("Identity fingerprint: "))
+        .expect("identity fingerprint")
+        .trim()
+        .to_string();
+    let output = run(
+        dir,
+        &["encrypt", "-k=k.key", "--signing-key=ident.key", "data.bin"],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    pin
+}
+
 #[test]
 fn attached_untrusted_or_bad_signature_fails_before_plaintext_creation() {
     let (_tmp, dir) = temp();
-    prepare_signed_encryption(&dir);
+    let pin = prepare_identity_signed(&dir);
     assert!(run(
         &dir,
         &[
             "sign",
             "--attached",
             "data.bin.jfc",
-            "--signing-key=signer.key"
+            "--signing-key=ident.key"
         ]
     )
     .status
     .success());
     assert!(
-        run(&dir, &["import-key", "signer.pub", "--jfcrypt-home=ring"])
+        run(&dir, &["import-key", "ident.pub", "--jfcrypt-home=ring"])
             .status
             .success()
     );
@@ -1356,8 +1386,8 @@ fn attached_untrusted_or_bad_signature_fails_before_plaintext_creation() {
             "decrypt",
             "-k=k.key",
             "bad.signed",
-            "--verify-key=signer.pub",
-            &format!("--verify-key-fingerprint={}", signing_pin(&dir)),
+            "--verify-key=ident.pub",
+            &format!("--verify-key-fingerprint={pin}"),
             "--output=bad.bin",
         ],
     );
@@ -1368,12 +1398,9 @@ fn attached_untrusted_or_bad_signature_fails_before_plaintext_creation() {
 #[test]
 fn verify_detached_signature_with_data_uses_keyring() {
     let (_tmp, dir) = temp();
-    let pin = {
-        prepare_signed_encryption(&dir);
-        signing_pin(&dir)
-    };
+    let pin = prepare_identity_signed(&dir);
     assert!(
-        run(&dir, &["import-key", "signer.pub", "--jfcrypt-home=ring"])
+        run(&dir, &["import-key", "ident.pub", "--jfcrypt-home=ring"])
             .status
             .success()
     );
@@ -1399,23 +1426,20 @@ fn verify_detached_signature_with_data_uses_keyring() {
 #[test]
 fn verify_attached_container_uses_keyring() {
     let (_tmp, dir) = temp();
-    let pin = {
-        prepare_signed_encryption(&dir);
-        signing_pin(&dir)
-    };
+    let pin = prepare_identity_signed(&dir);
     assert!(run(
         &dir,
         &[
             "sign",
             "--attached",
             "data.bin.jfc",
-            "--signing-key=signer.key"
+            "--signing-key=ident.key"
         ]
     )
     .status
     .success());
     assert!(
-        run(&dir, &["import-key", "signer.pub", "--jfcrypt-home=ring"])
+        run(&dir, &["import-key", "ident.pub", "--jfcrypt-home=ring"])
             .status
             .success()
     );

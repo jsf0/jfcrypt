@@ -1,21 +1,18 @@
-//! Local keyring CLI operations.
+//! Local identity keyring CLI operations.
 
-use jfcrypt::armor::{armor_encode, ArmorType};
+use jfcrypt::identity::{looks_like_private_identity_json, Identity, PublicIdentity};
 use jfcrypt::keyring::Keyring;
-use jfcrypt::signing::{
-    encode_public_key, generate_signing_key, protect_private_key, signing_fingerprint,
-    verifying_key, MlDsaSigningKey,
-};
-use jfcrypt::{Format, Options};
-use std::io::Write;
+use jfcrypt::{parse_header, Format, KeySource, Options};
+use std::io::{Cursor, Write};
 use std::path::PathBuf;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroize;
 
-use super::{get_passphrase_with_confirm, signing_cli, write_file_mode, CliOpts};
+use super::identity_cli;
+use super::{get_passphrase, get_passphrase_with_confirm, CliOpts};
 
 const PRIVATE_CAP: usize = 1024 * 1024;
 
-pub(crate) fn keyring(co: &CliOpts) -> Result<Keyring, Box<dyn std::error::Error>> {
+fn keyring_root(co: &CliOpts) -> Result<PathBuf, Box<dyn std::error::Error>> {
     let root = if let Some(path) = &co.keyring_home {
         PathBuf::from(path)
     } else if let Some(path) = std::env::var_os("JFCRYPT_HOME").filter(|path| !path.is_empty()) {
@@ -26,9 +23,19 @@ pub(crate) fn keyring(co: &CliOpts) -> Result<Keyring, Box<dyn std::error::Error
             .join(".config")
             .join("jfcrypt")
     };
-    let ring = Keyring::new(&root);
+    Ok(root)
+}
+
+pub(crate) fn keyring(co: &CliOpts) -> Result<Keyring, Box<dyn std::error::Error>> {
+    let ring = Keyring::new(&keyring_root(co)?);
     ring.ensure()?;
     Ok(ring)
+}
+
+fn keyring_database_present(co: &CliOpts) -> bool {
+    keyring_root(co)
+        .map(|root| root.join("keyring.sqlite").is_file())
+        .unwrap_or(false)
 }
 
 fn export_data(
@@ -37,7 +44,7 @@ fn export_data(
     mode: u32,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(path) = path {
-        write_file_mode(path, mode, |file| file.write_all(data))?;
+        super::write_file_mode(path, mode, |file| file.write_all(data))?;
     } else {
         let mut stdout = std::io::stdout();
         stdout.write_all(data)?;
@@ -46,23 +53,20 @@ fn export_data(
     Ok(())
 }
 
+fn is_encrypted_container(data: &[u8]) -> bool {
+    data.first() == Some(&b'{') && parse_header(&mut Cursor::new(data)).is_ok()
+}
+
 fn import_key(path: &str, co: &CliOpts, opts: &Options) -> Result<(), Box<dyn std::error::Error>> {
     let ring = keyring(co)?;
-    let public_candidate = signing_cli::read_capped_regular_file(path, 8192)?;
-    if let Ok(public) = signing_cli::decode_public_key_document(&public_candidate) {
-        let fingerprint = ring.import_public_der(&encode_public_key(&public)?)?;
-        eprintln!("Imported public key: {fingerprint}");
-        eprintln!("Trust: untrusted (use trust-key to enable verification)");
-        return Ok(());
-    }
+    #[cfg(unix)]
+    super::warn_if_permissive_privkey(path);
+    let data = super::signing_cli::read_capped_regular_file(path, PRIVATE_CAP)?;
 
-    let signing_key = signing_cli::load_signing_private_key(path, co.passphrase_fd)?;
-    let public = verifying_key(&signing_key);
-    let public_der = encode_public_key(&public)?;
-    let sealed = signing_cli::read_signing_private_document(path, PRIVATE_CAP)?;
-    if sealed.len() == 54 {
+    if looks_like_private_identity_json(&data) {
+        let identity = Identity::parse_private_document(&data)?;
         let mut passphrase = get_passphrase_with_confirm(
-            "Enter passphrase for imported private key: ",
+            "Enter passphrase for imported identity private key: ",
             "Confirm passphrase: ",
             co.passphrase_fd,
         )?;
@@ -72,39 +76,30 @@ fn import_key(path: &str, co: &CliOpts, opts: &Options) -> Result<(), Box<dyn st
             argon2_time: opts.argon2_time,
             argon2_threads: opts.argon2_threads,
         };
-        let result = protect_private_key(&signing_key, &passphrase, Some(&encryption_options));
+        let result = identity.seal_private(&passphrase, Some(&encryption_options));
         passphrase.zeroize();
-        let sealed_private = result?;
-        let fingerprint = ring.import_keypair(&public_der, &sealed_private)?;
-        eprintln!("Imported protected private key: {fingerprint}");
-    } else {
-        let fingerprint = ring.import_keypair(&public_der, &sealed)?;
-        eprintln!("Imported protected private key: {fingerprint}");
+        let sealed = result?;
+        let fingerprint = ring.import_keypair(identity.public(), &sealed)?;
+        eprintln!("Imported private identity: {fingerprint}");
+        eprintln!("Trust: untrusted (use trust-key to enable verification)");
+        return Ok(());
     }
-    eprintln!("Trust: untrusted (use trust-key to enable verification)");
-    Ok(())
-}
 
-fn generate_key(co: &CliOpts, opts: &Options) -> Result<(), Box<dyn std::error::Error>> {
-    let signing_key = generate_signing_key()?;
-    let public = verifying_key(&signing_key);
-    let public_der = encode_public_key(&public)?;
-    let mut passphrase = get_passphrase_with_confirm(
-        "Enter passphrase for keyring private key: ",
-        "Confirm passphrase: ",
-        co.passphrase_fd,
-    )?;
-    let encryption_options = Options {
-        format: Format::Base64,
-        argon2_memory: opts.argon2_memory,
-        argon2_time: opts.argon2_time,
-        argon2_threads: opts.argon2_threads,
-    };
-    let result = protect_private_key(&signing_key, &passphrase, Some(&encryption_options));
-    passphrase.zeroize();
-    let sealed = result?;
-    let fingerprint = keyring(co)?.import_keypair(&public_der, &sealed)?;
-    eprintln!("Fingerprint: {fingerprint}");
+    if is_encrypted_container(&data) {
+        let mut passphrase =
+            get_passphrase("Enter passphrase for private identity: ", co.passphrase_fd)?;
+        let result = Identity::decrypt_private_document(&data, &passphrase);
+        passphrase.zeroize();
+        let identity = result?;
+        let fingerprint = ring.import_keypair(identity.public(), &data)?;
+        eprintln!("Imported private identity: {fingerprint}");
+        eprintln!("Trust: untrusted (use trust-key to enable verification)");
+        return Ok(());
+    }
+
+    let public = identity_cli::parse_public_identity_bytes(&data)?;
+    let fingerprint = ring.import_public(&public)?;
+    eprintln!("Imported public identity: {fingerprint}");
     eprintln!("Trust: untrusted (use trust-key to enable verification)");
     Ok(())
 }
@@ -115,13 +110,9 @@ fn list_keys(co: &CliOpts, secret_only: bool) -> Result<(), Box<dyn std::error::
             continue;
         }
         println!(
-            "{} ML-DSA-87 {} private={}",
-            entry.fingerprint,
-            if entry.trusted {
-                "trusted"
-            } else {
-                "untrusted"
-            },
+            "{} identity trusted={} private={}",
+            entry.identity_id,
+            if entry.trusted { "yes" } else { "no" },
             if entry.has_private { "yes" } else { "no" }
         );
     }
@@ -158,19 +149,21 @@ pub(crate) fn run_command(
                     format!("{} takes no positional arguments", display_command(command)).into(),
                 );
             }
-            generate_key(co, opts)
+            identity_cli::run_identity_keyring_keygen(co, opts)
         }
         "--import" => {
             if co.positional.len() != 1 {
-                return Err("import-key requires one public or private key path".into());
+                return Err("import-key requires one public or private identity path".into());
             }
             import_key(&co.positional[0], co, opts)
         }
         "--trust-key" | "--untrust-key" => {
             if co.positional.len() != 1 {
-                return Err(
-                    format!("{} requires one full fingerprint", display_command(command)).into(),
-                );
+                return Err(format!(
+                    "{} requires one full identity fingerprint",
+                    display_command(command)
+                )
+                .into());
             }
             keyring(co)?.set_trust(&co.positional[0], command == "--trust-key")?;
             Ok(())
@@ -185,33 +178,25 @@ pub(crate) fn run_command(
         }
         "--export" | "--export-secret-key" => {
             if co.positional.len() != 1 {
-                return Err(
-                    format!("{} requires one full fingerprint", display_command(command)).into(),
-                );
+                return Err(format!(
+                    "{} requires one full identity fingerprint",
+                    display_command(command)
+                )
+                .into());
             }
             let ring = keyring(co)?;
             if command == "--export" {
                 let (_, public) = ring.read_public(&co.positional[0])?;
-                let der = encode_public_key(&public)?;
-                let data = if co.use_base64 {
-                    armor_encode(ArmorType::PublicKey, &der)?
-                } else {
-                    der
-                };
+                let data = public.to_json_bytes()?;
                 export_data(co.output_file.as_deref(), &data, 0o644)
             } else {
                 let data = ring.read_private(&co.positional[0])?;
-                let data = if co.use_base64 {
-                    armor_encode(ArmorType::PrivateKey, &data)?
-                } else {
-                    data
-                };
                 export_data(co.output_file.as_deref(), &data, 0o600)
             }
         }
         "--default-key" => {
             if co.positional.len() != 1 {
-                return Err("default-key requires one full fingerprint".into());
+                return Err("default-key requires one full identity fingerprint".into());
             }
             keyring(co)?.set_default(&co.positional[0])?;
             Ok(())
@@ -225,9 +210,11 @@ pub(crate) fn run_command(
         }
         "--delete-key" | "--delete-secret-key" => {
             if co.positional.len() != 1 {
-                return Err(
-                    format!("{} requires one full fingerprint", display_command(command)).into(),
-                );
+                return Err(format!(
+                    "{} requires one full identity fingerprint",
+                    display_command(command)
+                )
+                .into());
             }
             let ring = keyring(co)?;
             if command == "--delete-key" {
@@ -241,35 +228,72 @@ pub(crate) fn run_command(
     }
 }
 
-fn load_private(
+pub(crate) fn load_private_identity(
     ring: &Keyring,
-    fingerprint: &str,
+    identity_id: &str,
     passphrase_fd: Option<i32>,
-) -> Result<MlDsaSigningKey, Box<dyn std::error::Error>> {
-    let (fingerprint, expected_public) = ring.read_public(fingerprint)?;
-    let signing_key = signing_cli::load_signing_private_bytes(
-        Zeroizing::new(ring.read_private(&fingerprint)?),
-        passphrase_fd,
-    )?;
-    let actual_public = verifying_key(&signing_key);
-    if signing_fingerprint(&actual_public)? != fingerprint
-        || encode_public_key(&actual_public)? != encode_public_key(&expected_public)?
+) -> Result<Identity, Box<dyn std::error::Error>> {
+    let (normalized, expected_public) = ring.read_public(identity_id)?;
+    let sealed = ring.read_private(&normalized)?;
+    let mut passphrase = get_passphrase("Enter passphrase for identity: ", passphrase_fd)?;
+    let result = Identity::decrypt_private_document(&sealed, &passphrase);
+    passphrase.zeroize();
+    let identity = result?;
+    if identity.public().fingerprint() != normalized
+        || identity.public().to_json_bytes()? != expected_public.to_json_bytes()?
     {
-        return Err("private/public keyring fingerprint mismatch".into());
+        return Err("private identity does not match keyring public identity".into());
     }
-    Ok(signing_key)
+    Ok(identity)
+}
+
+pub(crate) fn selected_private_identity(
+    co: &CliOpts,
+) -> Result<Option<Identity>, Box<dyn std::error::Error>> {
+    let ring = keyring(co)?;
+    let identity_id = if let Some(identity_id) = &co.local_user {
+        Some(identity_id.clone())
+    } else {
+        ring.default_identity_id()?
+    };
+    identity_id
+        .map(|identity_id| load_private_identity(&ring, &identity_id, co.passphrase_fd))
+        .transpose()
 }
 
 pub(crate) fn selected_private_key(
     co: &CliOpts,
-) -> Result<Option<MlDsaSigningKey>, Box<dyn std::error::Error>> {
-    let ring = keyring(co)?;
-    let fingerprint = if let Some(fingerprint) = &co.local_user {
-        Some(fingerprint.clone())
-    } else {
-        ring.default_fingerprint()?
-    };
-    fingerprint
-        .map(|fingerprint| load_private(&ring, &fingerprint, co.passphrase_fd))
+) -> Result<Option<jfcrypt::signing::MlDsaSigningKey>, Box<dyn std::error::Error>> {
+    Ok(selected_private_identity(co)?.map(Identity::into_signing_key))
+}
+
+pub(crate) fn selected_decryption_key(
+    co: &CliOpts,
+) -> Result<Option<KeySource>, Box<dyn std::error::Error>> {
+    selected_private_identity(co)?
+        .map(|identity| identity.encryption_key_source().map_err(Into::into))
         .transpose()
+}
+
+pub(crate) fn default_decryption_key(
+    co: &CliOpts,
+) -> Result<Option<KeySource>, Box<dyn std::error::Error>> {
+    if !keyring_database_present(co) {
+        return Ok(None);
+    }
+    let ring = keyring(co)?;
+    let Some(identity_id) = ring.default_identity_id()? else {
+        return Ok(None);
+    };
+    let identity = load_private_identity(&ring, &identity_id, co.passphrase_fd)?;
+    Ok(Some(identity.encryption_key_source()?))
+}
+
+pub(crate) fn recipient_public_identity(
+    co: &CliOpts,
+    query: &str,
+) -> Result<(String, PublicIdentity), Box<dyn std::error::Error>> {
+    let ring = keyring(co)?;
+    ring.recipient_public_identity(query)
+        .map_err(|error| -> Box<dyn std::error::Error> { Box::new(error) })
 }

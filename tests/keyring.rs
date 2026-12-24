@@ -1,15 +1,8 @@
-use base64::engine::general_purpose::STANDARD as B64;
-use base64::Engine;
-use jfcrypt::crypto::HEADER_LEN;
+use jfcrypt::identity::{Identity, PublicIdentity};
 use jfcrypt::keyring::Keyring;
-use jfcrypt::signing::{
-    decode_public_key, encode_public_key, generate_signing_key, protect_private_key,
-    signing_fingerprint, verifying_key,
-};
-use jfcrypt::{parse_header, write_header, Format, Header, Options};
-use rusqlite::{Connection, OptionalExtension};
+use jfcrypt::signing::encode_private_key;
+use rusqlite::Connection;
 use std::fs;
-use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -58,293 +51,98 @@ fn kr_input(dir: &Path, args: &[&str], input: &[u8]) -> std::process::Output {
     run_input(dir, &full, input)
 }
 
-fn signer_pin(dir: &Path) -> String {
-    let public = fs::read(dir.join("signer.pub")).unwrap();
-    signing_fingerprint(&decode_public_key(&public).unwrap()).unwrap()
+fn stderr(output: &std::process::Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
-fn setup_signed(dir: &Path) -> String {
-    fs::write(dir.join("k.key"), [0x42u8; 32]).unwrap();
-    fs::write(dir.join("data.bin"), b"keyring integration plaintext").unwrap();
-    assert!(
-        run(dir, &["keygen", "--signing", "signer", "--no-passphrase"])
-            .status
-            .success()
+fn assert_ok(output: &std::process::Output, context: &str) {
+    assert!(output.status.success(), "{context}: {}", stderr(output));
+}
+
+fn parse_identity_fingerprint(stderr_text: &str) -> String {
+    stderr_text
+        .lines()
+        .find_map(|line| line.strip_prefix("Identity fingerprint: "))
+        .expect("missing Identity fingerprint line")
+        .trim()
+        .to_string()
+}
+
+fn parse_encryption_fingerprint(stderr_text: &str) -> String {
+    stderr_text
+        .lines()
+        .find_map(|line| line.strip_prefix("Encryption key fingerprint: "))
+        .expect("missing Encryption key fingerprint line")
+        .trim()
+        .to_string()
+}
+
+fn keygen_identity(dir: &Path, name: &str) -> String {
+    let output = run(dir, &["keygen", "--no-passphrase", name]);
+    assert_ok(&output, "identity keygen");
+    parse_identity_fingerprint(&stderr(&output))
+}
+
+fn keygen_identity_encrypted(dir: &Path, name: &str, passphrase: &str) -> String {
+    let output = run_input(
+        dir,
+        &["keygen", name, "-m=1M", "-i=1", "--pass-fd=0"],
+        format!("{passphrase}\n").as_bytes(),
     );
-    assert!(run(
-        dir,
-        &[
-            "encrypt",
-            "-k=k.key",
-            "--signing-key=signer.key",
-            "data.bin"
-        ]
-    )
-    .status
-    .success());
-    signer_pin(dir)
+    assert_ok(&output, "encrypted identity keygen");
+    parse_identity_fingerprint(&stderr(&output))
 }
 
-fn verify_with_keyring(dir: &Path) -> std::process::Output {
-    kr(
+fn keygen_keyring_identity(dir: &Path, passphrase: &str) -> (String, String) {
+    let output = kr_input(
         dir,
-        &["verify", "--signature", "data.bin.jfc.sig", "data.bin.jfc"],
+        &["keygen", "--keyring", "-m=1M", "-i=1", "--pass-fd=0"],
+        format!("{passphrase}\n").as_bytes(),
+    );
+    assert_ok(&output, "keyring identity keygen");
+    let text = stderr(&output);
+    (
+        parse_identity_fingerprint(&text),
+        parse_encryption_fingerprint(&text),
     )
-}
-
-fn import_public(dir: &Path) -> std::process::Output {
-    kr(dir, &["import-key", "signer.pub"])
 }
 
 fn keyring_db(dir: &Path) -> Connection {
     Connection::open(dir.join("ring/keyring.sqlite")).unwrap()
 }
 
-fn public_blob(dir: &Path, fingerprint: &str) -> Option<Vec<u8>> {
-    keyring_db(dir)
-        .query_row(
-            "SELECT public_der FROM keys WHERE fingerprint = ?1",
-            (fingerprint,),
-            |row| row.get::<_, Vec<u8>>(0),
-        )
-        .optional()
-        .unwrap()
-}
-
-fn private_blob(dir: &Path, fingerprint: &str) -> Option<Vec<u8>> {
-    keyring_db(dir)
-        .query_row(
-            "SELECT sealed_private FROM private_keys WHERE fingerprint = ?1",
-            (fingerprint,),
-            |row| row.get::<_, Vec<u8>>(0),
-        )
-        .optional()
-        .unwrap()
-}
-
-fn trust_state(dir: &Path, fingerprint: &str) -> Option<i64> {
-    keyring_db(dir)
-        .query_row(
-            "SELECT trusted FROM trust WHERE fingerprint = ?1",
-            (fingerprint,),
-            |row| row.get::<_, i64>(0),
-        )
-        .optional()
-        .unwrap()
+fn write_data(dir: &Path, name: &str) {
+    fs::write(dir.join(name), b"identity keyring integration payload").unwrap();
 }
 
 #[test]
-fn unsupported_sqlite_schema_version_fails_closed() {
+fn identity_keygen_creates_structured_files_and_prints_fingerprints() {
     let (_tmp, dir) = temp();
-    setup_signed(&dir);
-    assert!(import_public(&dir).status.success());
-    keyring_db(&dir)
-        .execute(
-            "UPDATE metadata SET value = '999' WHERE key = 'schema-version'",
-            (),
-        )
-        .unwrap();
-    assert!(!kr(&dir, &["list-keys"]).status.success());
-    keyring_db(&dir)
-        .execute(
-            "UPDATE metadata SET value = '1' WHERE key = 'schema-version'",
-            (),
-        )
-        .unwrap();
-    assert!(kr(&dir, &["list-keys"]).status.success());
-}
+    let output = run(&dir, &["keygen", "--no-passphrase", "ident"]);
+    assert_ok(&output, "keygen");
+    let text = stderr(&output);
+    let identity_id = parse_identity_fingerprint(&text);
+    assert_eq!(identity_id.len(), 128);
 
-#[test]
-fn public_import_uses_sqlite_instead_of_legacy_key_files() {
-    let (_tmp, dir) = temp();
-    let pin = setup_signed(&dir);
-    let imported = import_public(&dir);
+    let public_bytes = fs::read(dir.join("ident.pub")).unwrap();
+    let public = PublicIdentity::parse(&public_bytes).unwrap();
+    assert_eq!(public.fingerprint(), identity_id);
+    assert_eq!(public.signing_fingerprint().unwrap().len(), 128);
+    assert_eq!(public.encryption_fingerprint().len(), 47);
+    assert!(String::from_utf8_lossy(&public_bytes).contains("\"format\":\"jfcrypt-identity\""));
+
+    let private_bytes = fs::read(dir.join("ident.key")).unwrap();
+    let private = Identity::parse_private_document(&private_bytes).unwrap();
+    assert_eq!(private.fingerprint(), identity_id);
     assert!(
-        imported.status.success(),
-        "{}",
-        String::from_utf8_lossy(&imported.stderr)
+        String::from_utf8_lossy(&private_bytes).contains("\"format\":\"jfcrypt-identity-private\"")
     );
-    assert!(dir.join("ring/keyring.sqlite").is_file());
-    assert!(!dir
-        .join("ring/public")
-        .join(pin)
-        .with_extension("der")
-        .exists());
 
-    let listing = kr(&dir, &["list-keys"]);
-    assert!(
-        listing.status.success(),
-        "{}",
-        String::from_utf8_lossy(&listing.stderr)
-    );
-}
-
-#[test]
-fn import_defaults_to_untrusted_and_verification_fails() {
-    let (_tmp, dir) = temp();
-    setup_signed(&dir);
-    let output = import_public(&dir);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let output = verify_with_keyring(&dir);
-    assert!(!output.status.success());
-}
-
-#[test]
-fn explicit_trust_enables_keyid_lookup() {
-    let (_tmp, dir) = temp();
-    let pin = setup_signed(&dir);
-    assert!(import_public(&dir).status.success());
-    assert!(kr(&dir, &["trust-key", &pin]).status.success());
-    let output = verify_with_keyring(&dir);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
-#[test]
-fn untrust_and_missing_trust_fail_closed() {
-    let (_tmp, dir) = temp();
-    let pin = setup_signed(&dir);
-    assert!(import_public(&dir).status.success());
-    assert!(kr(&dir, &["trust-key", &pin]).status.success());
-    assert!(verify_with_keyring(&dir).status.success());
-    assert!(kr(&dir, &["untrust-key", &pin]).status.success());
-    assert!(!verify_with_keyring(&dir).status.success());
-    keyring_db(&dir)
-        .execute("DELETE FROM trust WHERE fingerprint = ?1", (&pin,))
-        .unwrap();
-    assert!(!verify_with_keyring(&dir).status.success());
-}
-
-#[test]
-fn import_never_changes_existing_trust() {
-    let (_tmp, dir) = temp();
-    let pin = setup_signed(&dir);
-    assert!(import_public(&dir).status.success());
-    assert!(kr(&dir, &["trust-key", &pin]).status.success());
-    assert_eq!(trust_state(&dir, &pin), Some(1));
-    assert!(import_public(&dir).status.success());
-    assert_eq!(trust_state(&dir, &pin), Some(1));
-}
-
-#[test]
-fn keypair_import_rejects_unsealed_private_seed() {
-    let (_tmp, dir) = temp();
-    setup_signed(&dir);
-    let ring = Keyring::new(&dir.join("ring"));
-    let public = fs::read(dir.join("signer.pub")).unwrap();
-    let raw_private = fs::read(dir.join("signer.key")).unwrap();
-    assert_eq!(raw_private.len(), 54);
-    let error = ring.import_keypair(&public, &raw_private).unwrap_err();
-    assert!(error.to_string().contains("protected"));
-    assert!(!dir.join("ring/keyring.sqlite").exists());
-}
-
-#[test]
-fn private_import_must_match_public_fingerprint() {
-    let (_tmp, dir) = temp();
-    let pin = setup_signed(&dir);
-    let generated = run_input(
-        &dir,
-        &[
-            "keygen",
-            "--signing",
-            "protected",
-            "-m=1M",
-            "-i=1",
-            "--pass-fd=0",
-        ],
-        b"private import passphrase\n",
-    );
-    assert!(generated.status.success());
-    let imported = kr_input(
-        &dir,
-        &["import-key", "protected.key", "--pass-fd=0"],
-        b"private import passphrase\n",
-    );
-    assert!(
-        imported.status.success(),
-        "{}",
-        String::from_utf8_lossy(&imported.stderr)
-    );
-    let protected_pin = {
-        let public = fs::read(dir.join("protected.pub")).unwrap();
-        signing_fingerprint(&decode_public_key(&public).unwrap()).unwrap()
-    };
-    assert!(private_blob(&dir, &protected_pin).is_some());
-    let canonical = public_blob(&dir, &protected_pin).unwrap();
-    assert_ne!(protected_pin, pin);
-
-    keyring_db(&dir)
-        .execute(
-            "UPDATE keys SET public_der = zeroblob(2614) WHERE fingerprint = ?1",
-            (&protected_pin,),
-        )
-        .unwrap();
-    let imported = kr_input(
-        &dir,
-        &["import-key", "protected.key", "--pass-fd=0"],
-        b"private import passphrase\n",
-    );
-    assert!(!imported.status.success());
-    assert_eq!(public_blob(&dir, &protected_pin).unwrap(), vec![0; 2614]);
-    assert_ne!(canonical, vec![0; 2614]);
-}
-
-#[test]
-fn reject_short_fingerprints_traversal_symlinks_and_nonregular_files() {
-    let (_tmp, dir) = temp();
-    let pin = setup_signed(&dir);
-    assert!(!kr(&dir, &["trust-key", "abcd"]).status.success());
-    assert!(!kr(&dir, &["trust-key", "../{pin}"]).status.success());
-    assert!(!kr(&dir, &["import-key", "ring"]).status.success());
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::symlink;
-        symlink("signer.pub", dir.join("linked.pub")).unwrap();
-        assert!(!kr(&dir, &["import-key", "linked.pub"]).status.success());
-    }
-    assert!(import_public(&dir).status.success());
-    keyring_db(&dir)
-        .execute(
-            "UPDATE keys SET public_der = zeroblob(2614) WHERE fingerprint = ?1",
-            (&pin,),
-        )
-        .unwrap();
-    assert!(!kr(&dir, &["list-keys"]).status.success());
-    assert!(pin.len() == 128);
-}
-
-#[test]
-fn keyring_permissions_and_atomic_update_cleanup() {
-    let (_tmp, dir) = temp();
-    let pin = setup_signed(&dir);
-    let children: Vec<std::process::Child> = (0..4)
-        .map(|_| {
-            command(&dir, &["import-key", "signer.pub", "--jfcrypt-home=ring"])
-                .spawn()
-                .unwrap()
-        })
-        .collect();
-    for child in children {
-        assert!(child.wait_with_output().unwrap().status.success());
-    }
-    assert!(kr(&dir, &["trust-key", &pin]).status.success());
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(
-            fs::metadata(dir.join("ring")).unwrap().permissions().mode() & 0o777,
-            0o700
-        );
-        assert_eq!(
-            fs::metadata(dir.join("ring/keyring.sqlite"))
+            fs::metadata(dir.join("ident.key"))
                 .unwrap()
                 .permissions()
                 .mode()
@@ -352,1473 +150,981 @@ fn keyring_permissions_and_atomic_update_cleanup() {
             0o600
         );
     }
-    for entry in fs::read_dir(dir.join("ring")).unwrap() {
-        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
-        assert!(!name.contains(".tmp."));
-        assert!(!name.ends_with("-journal"));
-        assert!(!name.ends_with("-wal"));
+}
+
+#[test]
+fn identity_keygen_encrypted_file_round_trips_through_encryption_and_signing() {
+    let (_tmp, dir) = temp();
+    let identity_id = keygen_identity_encrypted(&dir, "ident", "file pass");
+    write_data(&dir, "data.bin");
+
+    let sealed = fs::read(dir.join("ident.key")).unwrap();
+    assert_eq!(sealed.first(), Some(&b'{'));
+    Identity::validate_sealed_private(&sealed).unwrap();
+    let opened = Identity::decrypt_private_document(&sealed, b"file pass").unwrap();
+    assert_eq!(opened.fingerprint(), identity_id);
+
+    assert_ok(
+        &run(
+            &dir,
+            &[
+                "encrypt",
+                "--pubkey=ident.pub",
+                "--pubkey-fingerprint",
+                &identity_id,
+                "--output=sealed.jfc",
+                "data.bin",
+            ],
+        ),
+        "encrypt to identity",
+    );
+    assert_ok(
+        &run_input(
+            &dir,
+            &[
+                "decrypt",
+                "--privkey=ident.key",
+                "--pass-fd=0",
+                "--output=restored.bin",
+                "sealed.jfc",
+            ],
+            b"file pass\n",
+        ),
+        "decrypt identity",
+    );
+    assert_eq!(
+        fs::read(dir.join("restored.bin")).unwrap(),
+        fs::read(dir.join("data.bin")).unwrap()
+    );
+
+    assert_ok(
+        &run_input(
+            &dir,
+            &[
+                "sign",
+                "--detach",
+                "sealed.jfc",
+                "--signing-key=ident.key",
+                "--pass-fd=0",
+                "--signature-output=sealed.sig",
+            ],
+            b"file pass\n",
+        ),
+        "detached sign with identity",
+    );
+    assert_ok(
+        &run(
+            &dir,
+            &[
+                "verify",
+                "sealed.sig",
+                "sealed.jfc",
+                "--verify-key=ident.pub",
+                &format!("--verify-key-fingerprint={identity_id}"),
+            ],
+        ),
+        "verify identity signature",
+    );
+}
+
+#[test]
+fn identity_pin_accepts_identity_fingerprint_and_rejects_swapped_bundle() {
+    let (_tmp, dir) = temp();
+    let identity_id = keygen_identity(&dir, "ident");
+    let other_id = keygen_identity(&dir, "other");
+    assert_ne!(identity_id, other_id);
+    write_data(&dir, "data.bin");
+
+    assert_ok(
+        &run(
+            &dir,
+            &[
+                "encrypt",
+                "--pubkey=ident.pub",
+                &format!("--pubkey-fingerprint={identity_id}"),
+                "--output=ok.jfc",
+                "data.bin",
+            ],
+        ),
+        "encrypt with exact pin",
+    );
+
+    let mut wrong = identity_id.clone();
+    wrong.replace_range(0..1, if wrong.starts_with('a') { "b" } else { "a" });
+    let output = run(
+        &dir,
+        &[
+            "encrypt",
+            "--pubkey=ident.pub",
+            &format!("--pubkey-fingerprint={wrong}"),
+            "--output=bad.jfc",
+            "data.bin",
+        ],
+    );
+    assert!(!output.status.success());
+    assert!(stderr(&output).contains("fingerprint mismatch"));
+    assert!(!dir.join("bad.jfc").exists());
+
+    for bad in ["zz:00", "abcd", &"0".repeat(127), &"g".repeat(128)] {
+        let output = run(
+            &dir,
+            &[
+                "encrypt",
+                "--pubkey=ident.pub",
+                &format!("--pubkey-fingerprint={bad}"),
+                "--output=malformed.jfc",
+                "data.bin",
+            ],
+        );
+        assert!(!output.status.success(), "malformed pin accepted: {bad}");
+        assert!(stderr(&output).contains("malformed fingerprint"));
     }
-    assert!(kr(&dir, &["trust-key", &pin]).status.success());
+
+    let first =
+        Identity::parse_private_document(&fs::read(dir.join("ident.key")).unwrap()).unwrap();
+    let second =
+        Identity::parse_private_document(&fs::read(dir.join("other.key")).unwrap()).unwrap();
+    let mixed = PublicIdentity::from_keys(
+        first.public().signing_key().clone(),
+        second.public().encryption_public_key().to_vec(),
+    )
+    .unwrap();
+    fs::write(dir.join("mixed.pub"), mixed.to_json_bytes().unwrap()).unwrap();
+    let output = run(
+        &dir,
+        &[
+            "encrypt",
+            "--pubkey=mixed.pub",
+            &format!("--pubkey-fingerprint={identity_id}"),
+            "--output=mixed.jfc",
+            "data.bin",
+        ],
+    );
+    assert!(!output.status.success());
+    assert!(stderr(&output).contains("fingerprint mismatch"));
+    assert!(!dir.join("mixed.jfc").exists());
+}
+
+#[test]
+fn two_identities_supply_signing_and_encryption_components_automatically() {
+    let (_tmp, dir) = temp();
+    let sender = keygen_identity_encrypted(&dir, "sender", "sender pass");
+    let _recipient = keygen_identity_encrypted(&dir, "recipient", "recipient pass");
+    write_data(&dir, "data.bin");
+
+    assert_ok(
+        &run_input(
+            &dir,
+            &[
+                "encrypt",
+                "--pubkey=recipient.pub",
+                "--signing-key=sender.key",
+                "--signed-output=archive.signed",
+                "--pass-fd=0",
+                "data.bin",
+            ],
+            b"sender pass\n",
+        ),
+        "encrypt and attach signature",
+    );
+
+    assert_ok(
+        &run_input(
+            &dir,
+            &[
+                "decrypt",
+                "archive.signed",
+                "--privkey=recipient.key",
+                "--verify-key=sender.pub",
+                &format!("--verify-key-fingerprint={sender}"),
+                "--pass-fd=0",
+                "--output=restored.bin",
+            ],
+            b"recipient pass\n",
+        ),
+        "decrypt and verify attached",
+    );
+    assert_eq!(
+        fs::read(dir.join("restored.bin")).unwrap(),
+        fs::read(dir.join("data.bin")).unwrap()
+    );
+
+    assert_ok(
+        &run(
+            &dir,
+            &[
+                "verify",
+                "archive.signed",
+                "--verify-key=sender.pub",
+                &format!("--verify-key-fingerprint={sender}"),
+            ],
+        ),
+        "verify attached with sender public identity",
+    );
+
+    assert_ok(
+        &run_input(
+            &dir,
+            &[
+                "encrypt",
+                "--pubkey=recipient.pub",
+                "--signing-key=sender.key",
+                "--signature-output=detached.sig",
+                "--output=detached.jfc",
+                "--pass-fd=0",
+                "data.bin",
+            ],
+            b"sender pass\n",
+        ),
+        "encrypt with detached signature",
+    );
+    assert_ok(
+        &run(
+            &dir,
+            &[
+                "verify",
+                "detached.sig",
+                "detached.jfc",
+                "--verify-key=sender.pub",
+                &format!("--verify-key-fingerprint={sender}"),
+            ],
+        ),
+        "verify detached signature",
+    );
+}
+
+#[test]
+fn wrong_identity_component_or_pin_fails_closed() {
+    let (_tmp, dir) = temp();
+    let _first = keygen_identity(&dir, "first");
+    let second = keygen_identity(&dir, "second");
+    write_data(&dir, "data.bin");
+    assert_ok(
+        &run(
+            &dir,
+            &[
+                "encrypt",
+                "--pubkey=first.pub",
+                "--output=first.jfc",
+                "data.bin",
+            ],
+        ),
+        "encrypt",
+    );
+
+    let output = run(
+        &dir,
+        &[
+            "decrypt",
+            "--privkey=second.key",
+            "--output=wrong.bin",
+            "first.jfc",
+        ],
+    );
+    assert!(!output.status.success());
+    assert!(!dir.join("wrong.bin").exists());
+
+    assert_ok(
+        &run(
+            &dir,
+            &[
+                "sign",
+                "--detach",
+                "first.jfc",
+                "--signing-key=first.key",
+                "--signature-output=first.sig",
+            ],
+        ),
+        "sign with first identity",
+    );
+    let output = run(
+        &dir,
+        &[
+            "verify",
+            "first.sig",
+            "first.jfc",
+            "--verify-key=second.pub",
+            &format!("--verify-key-fingerprint={second}"),
+        ],
+    );
+    assert!(!output.status.success());
+    let output = run(
+        &dir,
+        &[
+            "verify",
+            "first.sig",
+            "first.jfc",
+            "--verify-key=first.pub",
+            &format!("--verify-key-fingerprint={second}"),
+        ],
+    );
+    assert!(!output.status.success());
+    assert!(stderr(&output).contains("fingerprint mismatch"));
+
+    // A private identity must not be accepted as a public encryption bundle,
+    // and a public identity must not be accepted as a private decryption key.
+    let output = run(
+        &dir,
+        &[
+            "encrypt",
+            "--pubkey=first.key",
+            "--output=private-as-public.jfc",
+            "data.bin",
+        ],
+    );
+    assert!(!output.status.success());
+    let output = run(
+        &dir,
+        &[
+            "decrypt",
+            "--privkey=first.pub",
+            "--output=public-as-private.bin",
+            "first.jfc",
+        ],
+    );
+    assert!(!output.status.success());
+    assert!(!dir.join("public-as-private.bin").exists());
+}
+
+#[test]
+fn keyring_public_import_trust_and_keyring_verification_flow() {
+    let (_tmp, dir) = temp();
+    let identity_id = keygen_identity(&dir, "ident");
+    write_data(&dir, "data.bin");
+    assert_ok(
+        &run(
+            &dir,
+            &[
+                "encrypt",
+                "--pubkey=ident.pub",
+                "--signing-key=ident.key",
+                "--signature-output=data.sig",
+                "--output=data.jfc",
+                "data.bin",
+            ],
+        ),
+        "encrypt and sign",
+    );
+    assert_ok(&kr(&dir, &["import-key", "ident.pub"]), "import public");
+
+    let output = kr(&dir, &["verify", "data.sig", "data.jfc"]);
+    assert!(!output.status.success(), "untrusted identity verified");
+    assert_ok(&kr(&dir, &["trust-key", &identity_id]), "trust identity");
+    assert_ok(
+        &kr(&dir, &["verify", "data.sig", "data.jfc"]),
+        "verify trusted",
+    );
+    assert_ok(&kr(&dir, &["trust-key", &identity_id]), "re-trust");
+
+    let listing = kr(&dir, &["list-keys"]);
+    assert_ok(&listing, "list keys");
+    let text = String::from_utf8_lossy(&listing.stdout).into_owned();
+    assert!(text.contains(&identity_id));
+    assert!(text.contains("trusted=yes private=no"));
+
+    assert_ok(&kr(&dir, &["untrust-key", &identity_id]), "untrust");
+    let output = kr(&dir, &["verify", "data.sig", "data.jfc"]);
+    assert!(!output.status.success(), "untrusted verification succeeded");
+    assert_ok(&kr(&dir, &["trust-key", &identity_id]), "retrust");
+    assert_ok(&kr(&dir, &["import-key", "ident.pub"]), "reimport");
+    assert_ok(
+        &kr(&dir, &["verify", "data.sig", "data.jfc"]),
+        "reimport changed trust state",
+    );
+}
+
+#[test]
+fn keyring_imports_raw_and_sealed_private_identities() {
+    let (_tmp, dir) = temp();
+    let raw_id = keygen_identity(&dir, "raw");
+    let sealed_id = keygen_identity_encrypted(&dir, "sealed", "sealed pass");
+
+    let output = kr_input(
+        &dir,
+        &["import-key", "raw.key", "--pass-fd=0", "-m=1M", "-i=1"],
+        b"ring pass\n",
+    );
+    assert_ok(&output, "import raw private identity");
+    assert!(stderr(&output).contains("Imported private identity"));
+
+    let output = kr_input(
+        &dir,
+        &["import-key", "sealed.key", "--pass-fd=0", "-m=1M", "-i=1"],
+        b"sealed pass\n",
+    );
+    assert_ok(&output, "import sealed private identity");
+    assert!(stderr(&output).contains("Imported private identity"));
+
+    let listing = kr(&dir, &["list-keys", "--secret"]);
+    assert_ok(&listing, "list secret keys");
+    let text = String::from_utf8_lossy(&listing.stdout).into_owned();
+    assert!(text.contains(&raw_id));
+    assert!(text.contains(&sealed_id));
+    assert!(text.contains("private=yes"));
+
+    let sealed_blob: Vec<u8> = keyring_db(&dir)
+        .query_row(
+            "SELECT sealed_private FROM private_identities WHERE identity_id = ?1",
+            (&sealed_id,),
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(sealed_blob, fs::read(dir.join("sealed.key")).unwrap());
+
+    let raw_blob: Vec<u8> = keyring_db(&dir)
+        .query_row(
+            "SELECT sealed_private FROM private_identities WHERE identity_id = ?1",
+            (&raw_id,),
+            |row| row.get(0),
+        )
+        .unwrap();
+    Identity::validate_sealed_private(&raw_blob).unwrap();
+    let raw_identity = Identity::decrypt_private_document(&raw_blob, b"ring pass").unwrap();
+    assert_eq!(raw_identity.fingerprint(), raw_id);
+    let raw_file =
+        Identity::parse_private_document(&fs::read(dir.join("raw.key")).unwrap()).unwrap();
+    assert_eq!(
+        encode_private_key(raw_identity.signing_key())
+            .unwrap()
+            .as_slice(),
+        encode_private_key(raw_file.signing_key())
+            .unwrap()
+            .as_slice()
+    );
+}
+
+#[test]
+fn keyring_recipient_encryption_and_local_user_decryption_and_signing() {
+    let (_tmp, dir) = temp();
+    let (identity_id, encryption_fingerprint) = keygen_keyring_identity(&dir, "ring pass");
+    write_data(&dir, "data.bin");
+
+    assert_ok(
+        &kr(&dir, &["encrypt", "--recipient", &identity_id, "data.bin"]),
+        "encrypt to keyring recipient",
+    );
+    let output = kr_input(
+        &dir,
+        &[
+            "decrypt",
+            "--local-user",
+            &identity_id,
+            "--allow-unsigned",
+            "--output=restored.bin",
+            "--pass-fd=0",
+            "data.bin.jfc",
+        ],
+        b"ring pass\n",
+    );
+    assert_ok(&output, "decrypt with keyring identity");
+    assert_eq!(
+        fs::read(dir.join("restored.bin")).unwrap(),
+        fs::read(dir.join("data.bin")).unwrap()
+    );
+
+    assert_ok(
+        &kr(
+            &dir,
+            &[
+                "encrypt",
+                "--recipient",
+                &encryption_fingerprint,
+                "--output=by-enc.jfc",
+                "data.bin",
+            ],
+        ),
+        "encrypt by encryption fingerprint",
+    );
+    let output = kr(
+        &dir,
+        &[
+            "encrypt",
+            "--recipient",
+            &identity_id,
+            "--pubkey=id.pub",
+            "data.bin",
+        ],
+    );
+    assert!(!output.status.success());
+    assert!(stderr(&output).contains("cannot be combined"));
+
+    fs::write(dir.join("k.key"), [0x42u8; 32]).unwrap();
+    assert_ok(
+        &run(
+            &dir,
+            &[
+                "encrypt",
+                "--keyfile=k.key",
+                "--output=plain.jfc",
+                "data.bin",
+            ],
+        ),
+        "keyfile encrypt",
+    );
+    assert_ok(
+        &kr_input(
+            &dir,
+            &[
+                "sign",
+                "--detach",
+                "plain.jfc",
+                "--local-user",
+                &identity_id,
+                "--signature-output=plain.sig",
+                "--pass-fd=0",
+            ],
+            b"ring pass\n",
+        ),
+        "sign with keyring identity",
+    );
+    assert_ok(&kr(&dir, &["trust-key", &identity_id]), "trust identity");
+    assert_ok(
+        &kr(&dir, &["verify", "plain.sig", "plain.jfc"]),
+        "verify keyring signature",
+    );
+
+    let output = kr_input(
+        &dir,
+        &[
+            "decrypt",
+            "--local-user",
+            &identity_id,
+            "--privkey=raw.key",
+            "--pass-fd=0",
+            "data.bin.jfc",
+        ],
+        b"x\n",
+    );
+    assert!(!output.status.success());
+    assert!(stderr(&output).contains("cannot be combined"));
+}
+
+#[test]
+fn keyring_default_identity_is_used_for_sign_and_decrypt() {
+    let (_tmp, dir) = temp();
+    let (identity_id, _) = keygen_keyring_identity(&dir, "ring pass");
+    write_data(&dir, "data.bin");
+    fs::write(dir.join("k.key"), [0x42u8; 32]).unwrap();
+    assert_ok(
+        &run(
+            &dir,
+            &[
+                "encrypt",
+                "--keyfile=k.key",
+                "--output=plain.jfc",
+                "data.bin",
+            ],
+        ),
+        "keyfile encrypt",
+    );
+    assert_ok(
+        &kr(&dir, &["export-key", &identity_id, "--output=id.pub"]),
+        "export public identity",
+    );
+    assert_ok(
+        &run(
+            &dir,
+            &[
+                "encrypt",
+                "--pubkey=id.pub",
+                "--output=to-identity.jfc",
+                "data.bin",
+            ],
+        ),
+        "encrypt to exported identity",
+    );
+    assert_ok(&kr(&dir, &["default-key", &identity_id]), "set default");
+
+    assert_ok(
+        &kr_input(
+            &dir,
+            &[
+                "sign",
+                "--detach",
+                "plain.jfc",
+                "--signature-output=default.sig",
+                "--pass-fd=0",
+            ],
+            b"ring pass\n",
+        ),
+        "sign with default identity",
+    );
+    assert_ok(&kr(&dir, &["trust-key", &identity_id]), "trust");
+    assert_ok(
+        &kr(&dir, &["verify", "default.sig", "plain.jfc"]),
+        "verify default signature",
+    );
+
+    assert_ok(
+        &kr_input(
+            &dir,
+            &[
+                "decrypt",
+                "--allow-unsigned",
+                "--output=default-restored.bin",
+                "--pass-fd=0",
+                "to-identity.jfc",
+            ],
+            b"ring pass\n",
+        ),
+        "decrypt with default identity",
+    );
+    assert_eq!(
+        fs::read(dir.join("default-restored.bin")).unwrap(),
+        fs::read(dir.join("data.bin")).unwrap()
+    );
+
+    assert_ok(&kr(&dir, &["clear-default-key"]), "clear default");
+    let output = kr_input(
+        &dir,
+        &[
+            "decrypt",
+            "--allow-unsigned",
+            "--output=after-clear.bin",
+            "--pass-fd=0",
+            "to-identity.jfc",
+        ],
+        b"\n",
+    );
+    assert!(
+        !output.status.success(),
+        "decrypt after clear used default identity"
+    );
+    assert!(!dir.join("after-clear.bin").exists());
+}
+
+#[test]
+fn keyring_export_delete_and_default_guards() {
+    let (_tmp, dir) = temp();
+    let identity_id = keygen_identity(&dir, "ident");
+    assert_ok(&kr(&dir, &["import-key", "ident.pub"]), "import public");
+
+    assert_ok(
+        &kr(&dir, &["export-key", &identity_id, "--output=exported.pub"]),
+        "export public",
+    );
+    let exported = PublicIdentity::parse(&fs::read(dir.join("exported.pub")).unwrap()).unwrap();
+    assert_eq!(exported.fingerprint(), identity_id);
+
+    let output = kr(&dir, &["default-key", &identity_id]);
+    assert!(!output.status.success());
+    assert!(stderr(&output).contains("private identity not found"));
+    let output = kr(&dir, &["export-key", "--secret", &identity_id]);
+    assert!(!output.status.success());
+    let output = kr(&dir, &["delete-key", "--secret", &identity_id]);
+    assert!(!output.status.success());
+    assert_ok(&kr(&dir, &["delete-key", &identity_id]), "delete public");
+    let listing = kr(&dir, &["list-keys"]);
+    assert_ok(&listing, "list after delete");
+    assert!(String::from_utf8_lossy(&listing.stdout).trim().is_empty());
+
+    let sealed_id = keygen_identity_encrypted(&dir, "sealed", "file pass");
+    let output = kr_input(
+        &dir,
+        &["import-key", "sealed.key", "--pass-fd=0"],
+        b"file pass\n",
+    );
+    assert_ok(&output, "import sealed");
+    assert_ok(&kr(&dir, &["default-key", &sealed_id]), "set default");
+    let output = kr(&dir, &["delete-key", "--secret", &sealed_id]);
+    assert!(!output.status.success());
+    assert!(stderr(&output).contains("clear the default"));
+    assert_ok(&kr(&dir, &["clear-default-key"]), "clear default");
+
+    assert_ok(
+        &kr(
+            &dir,
+            &[
+                "export-key",
+                "--secret",
+                &sealed_id,
+                "--output=exported.key",
+            ],
+        ),
+        "export private",
+    );
+    let stored: Vec<u8> = keyring_db(&dir)
+        .query_row(
+            "SELECT sealed_private FROM private_identities WHERE identity_id = ?1",
+            (&sealed_id,),
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(fs::read(dir.join("exported.key")).unwrap(), stored);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let database = dir.join("ring/keyring.sqlite");
-        fs::set_permissions(&database, fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(!kr(&dir, &["list-keys"]).status.success());
-        fs::set_permissions(&database, fs::Permissions::from_mode(0o600)).unwrap();
-        assert!(kr(&dir, &["list-keys"]).status.success());
+        assert_eq!(
+            fs::metadata(dir.join("exported.key"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
     }
-}
 
-#[test]
-fn default_key_and_local_user_require_matching_private_key() {
-    let (_tmp, dir) = temp();
-    setup_signed(&dir);
-    let generated = kr_input(
-        &dir,
-        &["keygen", "--keyring", "-m=1M", "-i=1", "--pass-fd=0"],
-        b"keyring private passphrase\n",
+    assert_ok(
+        &kr(&dir, &["delete-key", "--secret", &sealed_id]),
+        "delete private",
     );
-    assert!(
-        generated.status.success(),
-        "{}",
-        String::from_utf8_lossy(&generated.stderr)
-    );
-    let stderr = String::from_utf8_lossy(&generated.stderr);
-    let pin = stderr
-        .lines()
-        .find_map(|line| line.strip_prefix("Fingerprint: "))
-        .unwrap()
-        .trim()
-        .to_string();
-    assert_eq!(pin.len(), 128);
-
-    let output = run_input(
-        &dir,
-        &[
-            "sign",
-            "--detach",
-            "data.bin.jfc",
-            "--local-user",
-            &pin,
-            "--signature-output=local-separated.sig",
-            "--jfcrypt-home=ring",
-            "--pass-fd=0",
-        ],
-        b"keyring private passphrase\n",
-    );
-    assert!(
-        output.status.success(),
-        "separated --local-user failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let output = run_input(
-        &dir,
-        &[
-            "sign",
-            "--detach",
-            "data.bin.jfc",
-            &format!("--local-user={pin}"),
-            "--signature-output=local.sig",
-            "--jfcrypt-home=ring",
-            "--pass-fd=0",
-        ],
-        b"keyring private passphrase\n",
-    );
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-
-    let configured = kr(&dir, &["default-key", &pin]);
-    assert!(
-        configured.status.success(),
-        "{}",
-        String::from_utf8_lossy(&configured.stderr)
-    );
-    let output = run_input(
-        &dir,
-        &[
-            "sign",
-            "--detach",
-            "data.bin.jfc",
-            "--signature-output=default.sig",
-            "--jfcrypt-home=ring",
-            "--pass-fd=0",
-        ],
-        b"keyring private passphrase\n",
-    );
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(kr(&dir, &["delete-key", "--secret", &pin]).status.success());
-    let output = run_input(
-        &dir,
-        &[
-            "sign",
-            "--detach",
-            "data.bin.jfc",
-            &format!("--local-user={pin}"),
-            "--signature-output=missing.sig",
-            "--jfcrypt-home=ring",
-            "--pass-fd=0",
-        ],
-        b"keyring private passphrase\n",
-    );
-    assert!(!output.status.success());
-}
-
-#[test]
-fn public_export_and_listings_never_expose_private_material() {
-    let (_tmp, dir) = temp();
-    setup_signed(&dir);
-    let generated = kr_input(
-        &dir,
-        &["keygen", "--keyring", "-m=1M", "-i=1", "--pass-fd=0"],
-        b"export private passphrase\n",
-    );
-    assert!(generated.status.success());
-    let pin = String::from_utf8_lossy(&generated.stderr)
-        .lines()
-        .find_map(|line| line.strip_prefix("Fingerprint: "))
-        .unwrap()
-        .trim()
-        .to_string();
     let listing = kr(&dir, &["list-keys"]);
-    assert!(listing.status.success());
-    assert!(String::from_utf8_lossy(&listing.stdout).contains(&pin));
-    let secret_listing = kr(&dir, &["list-keys", "--secret"]);
-    assert!(secret_listing.status.success());
-    assert!(String::from_utf8_lossy(&secret_listing.stdout).contains(&pin));
-    assert!(kr(&dir, &["list-keys"]).status.success());
-    assert!(kr(&dir, &["export-key", &pin, "--output=export.der"])
-        .status
-        .success());
-    assert_eq!(fs::read(dir.join("export.der")).unwrap().len(), 2614);
-    assert!(!kr(&dir, &["export-key", "--secret"]).status.success());
-    assert!(kr(
-        &dir,
-        &["export-key", "--secret", &pin, "--output=export.key"]
-    )
-    .status
-    .success());
-    let private = fs::read(dir.join("export.key")).unwrap();
-    assert_eq!(private[0], b'{');
-    assert!(!String::from_utf8_lossy(&listing.stdout).contains("PRIVATE KEY"));
+    assert!(String::from_utf8_lossy(&listing.stdout).contains("private=no"));
+    assert_ok(&kr(&dir, &["delete-key", &sealed_id]), "delete identity");
 }
 
 #[test]
-fn orphan_database_rows_fail_listing_closed() {
+fn keyring_private_mismatch_and_tampered_public_bundle_fail_closed() {
     let (_tmp, dir) = temp();
-    setup_signed(&dir);
-    assert!(import_public(&dir).status.success());
-    let database = keyring_db(&dir);
-    database.execute_batch("PRAGMA foreign_keys=OFF;").unwrap();
-    database
-        .execute(
-            "INSERT INTO private_keys(fingerprint, sealed_private) VALUES (?1, ?2)",
-            ("f".repeat(128), b"{}".as_slice()),
+    let first = keygen_identity_encrypted(&dir, "first", "same pass");
+    let second = keygen_identity_encrypted(&dir, "second", "same pass");
+    let output = kr_input(
+        &dir,
+        &["import-key", "first.key", "--pass-fd=0"],
+        b"same pass\n",
+    );
+    assert_ok(&output, "import first private");
+    let output = kr_input(
+        &dir,
+        &["import-key", "second.key", "--pass-fd=0"],
+        b"same pass\n",
+    );
+    assert_ok(&output, "import second private");
+
+    let second_blob: Vec<u8> = keyring_db(&dir)
+        .query_row(
+            "SELECT sealed_private FROM private_identities WHERE identity_id = ?1",
+            (&second,),
+            |row| row.get(0),
         )
         .unwrap();
-    assert!(!kr(&dir, &["list-keys"]).status.success());
-}
-
-#[test]
-fn substituted_private_blob_cannot_sign_under_another_identity() {
-    let (_tmp, dir) = temp();
-    setup_signed(&dir);
-    let passphrase = b"shared private substitution passphrase\n";
-    for name in ["identity-a", "identity-b"] {
-        let generated = run_input(
-            &dir,
-            &["keygen", "--signing", name, "-m=1M", "-i=1", "--pass-fd=0"],
-            passphrase,
-        );
-        assert!(generated.status.success());
-        let imported = kr_input(
-            &dir,
-            &["import-key", &format!("{name}.key"), "--pass-fd=0"],
-            passphrase,
-        );
-        assert!(imported.status.success());
-    }
-    let pin_a = signing_fingerprint(
-        &decode_public_key(&fs::read(dir.join("identity-a.pub")).unwrap()).unwrap(),
-    )
-    .unwrap();
-    let pin_b = signing_fingerprint(
-        &decode_public_key(&fs::read(dir.join("identity-b.pub")).unwrap()).unwrap(),
-    )
-    .unwrap();
-    let blob_b = private_blob(&dir, &pin_b).unwrap();
     keyring_db(&dir)
         .execute(
-            "UPDATE private_keys SET sealed_private = ?1 WHERE fingerprint = ?2",
-            (&blob_b, &pin_a),
+            "UPDATE private_identities SET sealed_private = ?1 WHERE identity_id = ?2",
+            (&second_blob, &first),
         )
         .unwrap();
 
-    let output = run_input(
+    fs::write(dir.join("k.key"), [0x42u8; 32]).unwrap();
+    write_data(&dir, "data.bin");
+    assert_ok(
+        &run(
+            &dir,
+            &[
+                "encrypt",
+                "--keyfile=k.key",
+                "--output=plain.jfc",
+                "data.bin",
+            ],
+        ),
+        "keyfile encrypt",
+    );
+    let output = kr_input(
         &dir,
         &[
             "sign",
             "--detach",
-            "data.bin.jfc",
-            &format!("--local-user={pin_a}"),
-            "--signature-output=substituted.sig",
-            "--jfcrypt-home=ring",
+            "plain.jfc",
+            "--local-user",
+            &first,
+            "--signature-output=mismatch.sig",
             "--pass-fd=0",
         ],
-        passphrase,
+        b"same pass\n",
     );
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("private/public"));
-    assert!(!dir.join("substituted.sig").exists());
-}
+    assert!(stderr(&output).contains("does not match keyring public identity"));
+    assert!(!dir.join("mismatch.sig").exists());
 
-#[test]
-fn private_blob_stays_sealed_and_public_operations_need_no_passphrase() {
-    let (_tmp, dir) = temp();
-    let pin = setup_signed(&dir);
-    let raw_private = fs::read(dir.join("signer.key")).unwrap();
-    assert_eq!(raw_private.len(), 54);
-    let imported = kr_input(
-        &dir,
-        &["import-key", "signer.key", "-m=1M", "-i=1", "--pass-fd=0"],
-        b"sealed database private passphrase\n",
-    );
-    assert!(
-        imported.status.success(),
-        "{}",
-        String::from_utf8_lossy(&imported.stderr)
-    );
-
-    let sealed = private_blob(&dir, &pin).unwrap();
-    assert_eq!(sealed.first(), Some(&b'{'));
-    assert_ne!(sealed, raw_private);
-    let database_bytes = fs::read(dir.join("ring/keyring.sqlite")).unwrap();
-    assert!(!database_bytes
-        .windows(raw_private.len())
-        .any(|window| window == raw_private));
-
-    for args in [
-        &["list-keys"][..],
-        &["list-keys", "--secret"][..],
-        &["export-key", &pin, "--output=public-without-passphrase.der"][..],
-        &["trust-key", &pin][..],
-        &["untrust-key", &pin][..],
-        &[
-            "export-key",
-            "--secret",
-            &pin,
-            "--output=sealed-without-passphrase.jfc",
-        ][..],
-    ] {
-        let output = kr(&dir, args);
-        assert!(
-            output.status.success(),
-            "passphrase-free operation failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-    assert_eq!(
-        fs::read(dir.join("sealed-without-passphrase.jfc")).unwrap(),
-        sealed
-    );
-
-    let wrong = run_input(
-        &dir,
-        &[
-            "sign",
-            "--detach",
-            "data.bin.jfc",
-            &format!("--local-user={pin}"),
-            "--signature-output=wrong-passphrase.sig",
-            "--jfcrypt-home=ring",
-            "--pass-fd=0",
-        ],
-        b"wrong private passphrase\n",
-    );
-    assert!(!wrong.status.success());
-    assert!(!dir.join("wrong-passphrase.sig").exists());
-
-    let signed = run_input(
-        &dir,
-        &[
-            "sign",
-            "--detach",
-            "data.bin.jfc",
-            &format!("--local-user={pin}"),
-            "--signature-output=correct-passphrase.sig",
-            "--jfcrypt-home=ring",
-            "--pass-fd=0",
-        ],
-        b"sealed database private passphrase\n",
-    );
-    assert!(
-        signed.status.success(),
-        "{}",
-        String::from_utf8_lossy(&signed.stderr)
-    );
-}
-
-#[test]
-fn default_public_delete_fails_without_removing_key_material() {
-    let (_tmp, dir) = temp();
-    setup_signed(&dir);
-    let generated = kr_input(
-        &dir,
-        &["keygen", "--keyring", "-m=1M", "-i=1", "--pass-fd=0"],
-        b"default delete passphrase\n",
-    );
-    assert!(generated.status.success());
-    let pin = String::from_utf8_lossy(&generated.stderr)
-        .lines()
-        .find_map(|line| line.strip_prefix("Fingerprint: "))
-        .unwrap()
-        .trim()
-        .to_string();
-    let configured = kr(&dir, &["default-key", &pin]);
-    assert!(
-        configured.status.success(),
-        "{}",
-        String::from_utf8_lossy(&configured.stderr)
-    );
-    assert!(kr(&dir, &["delete-key", "--secret", &pin]).status.success());
-    assert!(private_blob(&dir, &pin).is_none());
-    assert!(!kr(&dir, &["delete-key", &pin]).status.success());
-    assert!(public_blob(&dir, &pin).is_some());
-    assert!(kr(&dir, &["clear-default-key"]).status.success());
-    assert!(kr(&dir, &["delete-key", &pin]).status.success());
-    assert!(public_blob(&dir, &pin).is_none());
-}
-
-#[test]
-fn delete_secret_key_requires_explicit_secret_operation() {
-    let (_tmp, dir) = temp();
-    setup_signed(&dir);
-    let generated = kr_input(
-        &dir,
-        &["keygen", "--keyring", "-m=1M", "-i=1", "--pass-fd=0"],
-        b"delete private passphrase\n",
-    );
-    assert!(generated.status.success());
-    let pin = String::from_utf8_lossy(&generated.stderr)
-        .lines()
-        .find_map(|line| line.strip_prefix("Fingerprint: "))
-        .unwrap()
-        .trim()
-        .to_string();
-    assert!(!kr(&dir, &["delete-key", &pin]).status.success());
-    assert!(kr(&dir, &["delete-key", "--secret", &pin]).status.success());
-    assert!(private_blob(&dir, &pin).is_none());
-    assert!(public_blob(&dir, &pin).is_some());
-    assert!(kr(&dir, &["delete-key", &pin]).status.success());
-    assert!(public_blob(&dir, &pin).is_none());
-}
-
-#[test]
-fn trust_tampering_and_symlinked_database_fail_closed() {
-    let (_tmp, dir) = temp();
-    let pin = setup_signed(&dir);
-    assert!(import_public(&dir).status.success());
-    assert!(kr(&dir, &["trust-key", &pin]).status.success());
-    assert!(verify_with_keyring(&dir).status.success());
-
-    let database = keyring_db(&dir);
-    database
-        .pragma_update(None, "ignore_check_constraints", "ON")
-        .unwrap();
-    database
-        .execute(
-            "UPDATE trust SET trusted = 2 WHERE fingerprint = ?1",
-            (&pin,),
-        )
-        .unwrap();
-    assert!(!verify_with_keyring(&dir).status.success());
+    let first_blob: Vec<u8> = fs::read(dir.join("first.key")).unwrap();
     keyring_db(&dir)
         .execute(
-            "UPDATE trust SET trusted = 1 WHERE fingerprint = ?1",
-            (&pin,),
+            "UPDATE private_identities SET sealed_private = ?1 WHERE identity_id = ?2",
+            (&first_blob, &first),
         )
         .unwrap();
-    assert!(verify_with_keyring(&dir).status.success());
+    let second_public: Vec<u8> = keyring_db(&dir)
+        .query_row(
+            "SELECT public_bundle FROM identities WHERE identity_id = ?1",
+            (&second,),
+            |row| row.get(0),
+        )
+        .unwrap();
+    keyring_db(&dir)
+        .execute(
+            "UPDATE identities SET public_bundle = ?1 WHERE identity_id = ?2",
+            (&second_public, &first),
+        )
+        .unwrap();
+    let output = kr(&dir, &["list-keys"]);
+    assert!(!output.status.success());
+    assert!(stderr(&output).contains("stored identity bundle/fingerprint mismatch"));
+}
+
+#[test]
+fn keyring_rejects_unsealed_private_identity_and_conflicting_component_reuse() {
+    let (_tmp, dir) = temp();
+    let ring = Keyring::new(&dir.join("ring"));
+    let first = Identity::generate().unwrap();
+    let second = Identity::generate().unwrap();
+    let raw_private = first.private_document_bytes().unwrap();
+    let error = ring
+        .import_keypair(first.public(), &raw_private)
+        .unwrap_err();
+    assert!(error.to_string().contains("passphrase-encrypted"));
+    assert!(!dir.join("ring/keyring.sqlite").exists());
+
+    let mixed = PublicIdentity::from_keys(
+        first.public().signing_key().clone(),
+        second.public().encryption_public_key().to_vec(),
+    )
+    .unwrap();
+    ring.import_public(first.public()).unwrap();
+    let error = ring.import_public(&mixed).unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("already belongs to another identity"));
+    ring.import_public(second.public()).unwrap();
+    let error = ring.import_public(&mixed).unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("already belongs to another identity"));
+}
+
+#[test]
+fn keyring_schema_version_and_old_schema_fail_closed() {
+    let (_tmp, dir) = temp();
+    keygen_keyring_identity(&dir, "ring pass");
+    keyring_db(&dir)
+        .execute(
+            "UPDATE metadata SET value = '999' WHERE key = 'schema-version'",
+            (),
+        )
+        .unwrap();
+    let output = kr(&dir, &["list-keys"]);
+    assert!(!output.status.success());
+    assert!(stderr(&output).contains("unsupported SQLite keyring schema version"));
+    keyring_db(&dir)
+        .execute(
+            "UPDATE metadata SET value = '2' WHERE key = 'schema-version'",
+            (),
+        )
+        .unwrap();
+    assert_ok(
+        &kr(&dir, &["list-keys"]),
+        "list with restored schema version",
+    );
+
+    let (_old_tmp, old_dir) = temp();
+    fs::create_dir_all(old_dir.join("ring")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(old_dir.join("ring"), fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let db = Connection::open(old_dir.join("ring/keyring.sqlite")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+         INSERT INTO metadata VALUES ('schema-version', '1');",
+    )
+    .unwrap();
+    drop(db);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(
+            old_dir.join("ring/keyring.sqlite"),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+    }
+    let output = kr(&old_dir, &["list-keys"]);
+    assert!(!output.status.success());
+    assert!(stderr(&output).contains("unsupported SQLite keyring schema version: 1"));
+}
+
+#[test]
+#[cfg(unix)]
+fn keyring_root_permissions_fail_closed() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_tmp, dir) = temp();
+    fs::create_dir_all(dir.join("ring")).unwrap();
+    fs::set_permissions(dir.join("ring"), fs::Permissions::from_mode(0o755)).unwrap();
+    let output = kr(&dir, &["list-keys"]);
+    assert!(!output.status.success());
+    assert!(stderr(&output).contains("mode 0700"));
+}
+
+#[test]
+fn identity_keygen_preserves_preexisting_files_and_symlinks() {
+    let (_tmp, dir) = temp();
+    fs::write(dir.join("ident.key"), b"private sentinel").unwrap();
+    let output = run(&dir, &["keygen", "--no-passphrase", "ident"]);
+    assert!(!output.status.success());
+    assert_eq!(
+        fs::read(dir.join("ident.key")).unwrap(),
+        b"private sentinel"
+    );
+    assert!(!dir.join("ident.pub").exists());
+
+    fs::remove_file(dir.join("ident.key")).unwrap();
+    fs::write(dir.join("ident.pub"), b"public sentinel").unwrap();
+    let output = run(&dir, &["keygen", "--no-passphrase", "ident"]);
+    assert!(!output.status.success());
+    assert_eq!(fs::read(dir.join("ident.pub")).unwrap(), b"public sentinel");
+    assert!(!dir.join("ident.key").exists());
 
     #[cfg(unix)]
     {
         use std::os::unix::fs::symlink;
-        let database = dir.join("ring/keyring.sqlite");
-        fs::rename(&database, dir.join("ring/valid.sqlite")).unwrap();
-        symlink("valid.sqlite", &database).unwrap();
-        assert!(!verify_with_keyring(&dir).status.success());
+        fs::remove_file(dir.join("ident.pub")).unwrap();
+        fs::write(dir.join("target.key"), b"symlink target").unwrap();
+        symlink("target.key", dir.join("ident.key")).unwrap();
+        let output = run(&dir, &["keygen", "--no-passphrase", "ident"]);
+        assert!(!output.status.success());
+        assert_eq!(fs::read(dir.join("target.key")).unwrap(), b"symlink target");
+        assert!(!dir.join("ident.pub").exists());
     }
 }
 
 #[test]
-fn concurrent_legacy_migration_converges_on_one_trusted_key() {
+fn keyring_identity_keygen_is_concurrent_safe() {
     let (_tmp, dir) = temp();
-    let pin = setup_signed(&dir);
-    fs::create_dir(dir.join("ring")).unwrap();
-    for name in ["public", "private", "trust"] {
-        fs::create_dir(dir.join("ring").join(name)).unwrap();
-    }
-    fs::write(
-        dir.join("ring/public").join(&pin).with_extension("der"),
-        fs::read(dir.join("signer.pub")).unwrap(),
-    )
-    .unwrap();
-    fs::write(dir.join("ring/trust").join(&pin), b"trusted\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        for name in ["", "public", "private", "trust"] {
-            fs::set_permissions(
-                dir.join("ring").join(name),
-                fs::Permissions::from_mode(0o700),
-            )
-            .unwrap();
-        }
-        fs::set_permissions(
-            dir.join("ring/public").join(&pin).with_extension("der"),
-            fs::Permissions::from_mode(0o644),
-        )
-        .unwrap();
-        fs::set_permissions(
-            dir.join("ring/trust").join(&pin),
-            fs::Permissions::from_mode(0o600),
-        )
-        .unwrap();
-    }
-
-    let children: Vec<std::process::Child> = (0..16)
+    let children: Vec<std::process::Child> = (0..4)
         .map(|_| {
-            command(
+            let mut child = command(
                 &dir,
                 &[
-                    "verify",
-                    "--signature",
-                    "data.bin.jfc.sig",
-                    "data.bin.jfc",
+                    "keygen",
+                    "--keyring",
                     "--jfcrypt-home=ring",
+                    "-m=1M",
+                    "-i=1",
+                    "--pass-fd=0",
                 ],
-            )
-            .spawn()
-            .unwrap()
+            );
+            child.stdin(Stdio::piped());
+            let mut child = child.spawn().unwrap();
+            use std::io::Write;
+            let _ = child.stdin.take().unwrap().write_all(b"race pass\n");
+            child
         })
         .collect();
+    let mut successes = 0;
+    let mut failures = Vec::new();
     for child in children {
         let output = child.wait_with_output().unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-    let database = keyring_db(&dir);
-    assert_eq!(
-        database
-            .query_row("SELECT COUNT(*) FROM keys", [], |row| row.get::<_, i64>(0))
-            .unwrap(),
-        1
-    );
-    assert_eq!(trust_state(&dir, &pin), Some(1));
-}
-
-#[test]
-fn malformed_legacy_record_aborts_before_any_key_import() {
-    let (_tmp, dir) = temp();
-    let pin = setup_signed(&dir);
-    fs::create_dir(dir.join("ring")).unwrap();
-    for name in ["public", "private", "trust"] {
-        fs::create_dir(dir.join("ring").join(name)).unwrap();
-    }
-    let public_path = dir.join("ring/public").join(&pin).with_extension("der");
-    let public = fs::read(dir.join("signer.pub")).unwrap();
-    fs::write(&public_path, &public).unwrap();
-    fs::write(dir.join("ring/trust").join(&pin), b"trusted").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        for name in ["", "public", "private", "trust"] {
-            fs::set_permissions(
-                dir.join("ring").join(name),
-                fs::Permissions::from_mode(0o700),
-            )
-            .unwrap();
-        }
-        fs::set_permissions(&public_path, fs::Permissions::from_mode(0o644)).unwrap();
-        fs::set_permissions(
-            dir.join("ring/trust").join(&pin),
-            fs::Permissions::from_mode(0o600),
-        )
-        .unwrap();
-    }
-
-    assert!(!kr(&dir, &["list-keys"]).status.success());
-    let database = keyring_db(&dir);
-    assert_eq!(
-        database
-            .query_row("SELECT COUNT(*) FROM keys", [], |row| row.get::<_, i64>(0))
-            .unwrap(),
-        0
-    );
-    assert_eq!(
-        database
-            .query_row(
-                "SELECT value FROM metadata WHERE key = 'legacy-migrated'",
-                [],
-                |row| row.get::<_, String>(0),
-            )
-            .unwrap(),
-        "0"
-    );
-    assert_eq!(fs::read(public_path).unwrap(), public);
-}
-
-#[test]
-fn legacy_file_keyring_migrates_atomically_and_remains_unchanged() {
-    let (_tmp, dir) = temp();
-    setup_signed(&dir);
-    let passphrase = b"legacy keyring private passphrase\n";
-    let generated = run_input(
-        &dir,
-        &[
-            "keygen",
-            "--signing",
-            "legacy-signer",
-            "-m=1M",
-            "-i=1",
-            "--pass-fd=0",
-        ],
-        passphrase,
-    );
-    assert!(generated.status.success());
-    let public = fs::read(dir.join("legacy-signer.pub")).unwrap();
-    let sealed = fs::read(dir.join("legacy-signer.key")).unwrap();
-    let pin = signing_fingerprint(&decode_public_key(&public).unwrap()).unwrap();
-    let signed = run_input(
-        &dir,
-        &[
-            "sign",
-            "--detach",
-            "data.bin.jfc",
-            "--signing-key=legacy-signer.key",
-            "--signature-output=legacy.sig",
-            "--pass-fd=0",
-        ],
-        passphrase,
-    );
-    assert!(signed.status.success());
-
-    fs::create_dir(dir.join("ring")).unwrap();
-    for name in ["public", "private", "trust"] {
-        fs::create_dir(dir.join("ring").join(name)).unwrap();
-    }
-    fs::write(
-        dir.join("ring/public").join(&pin).with_extension("der"),
-        &public,
-    )
-    .unwrap();
-    fs::write(
-        dir.join("ring/private").join(&pin).with_extension("jfc"),
-        &sealed,
-    )
-    .unwrap();
-    fs::write(dir.join("ring/trust").join(&pin), b"trusted\n").unwrap();
-    fs::write(dir.join("ring/config"), format!("default-key={pin}\n")).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        for name in ["", "public", "private", "trust"] {
-            fs::set_permissions(
-                dir.join("ring").join(name),
-                fs::Permissions::from_mode(0o700),
-            )
-            .unwrap();
-        }
-        for name in ["public", "private", "trust", "config"] {
-            let path = match name {
-                "public" => dir.join("ring/public").join(&pin).with_extension("der"),
-                "private" => dir.join("ring/private").join(&pin).with_extension("jfc"),
-                "trust" => dir.join("ring/trust").join(&pin),
-                _ => dir.join("ring/config"),
-            };
-            fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+        if output.status.success() {
+            successes += 1;
+        } else {
+            failures.push(stderr(&output));
         }
     }
-
+    assert_eq!(
+        successes, 4,
+        "concurrent keyring keygen lost identities: {failures:?}"
+    );
     let listing = kr(&dir, &["list-keys"]);
-    assert!(
-        listing.status.success(),
-        "{}",
-        String::from_utf8_lossy(&listing.stderr)
-    );
-    let text = String::from_utf8_lossy(&listing.stdout);
-    assert!(text.contains(&pin));
-    assert!(text.contains("trusted private=yes"));
-
-    let verified = kr(
-        &dir,
-        &["verify", "--signature", "legacy.sig", "data.bin.jfc"],
-    );
-    assert!(
-        verified.status.success(),
-        "{}",
-        String::from_utf8_lossy(&verified.stderr)
-    );
-    assert!(kr(
-        &dir,
-        &[
-            "export-key",
-            "--secret",
-            &pin,
-            "--output=migrated-sealed.jfc",
-        ],
-    )
-    .status
-    .success());
-    assert_eq!(fs::read(dir.join("migrated-sealed.jfc")).unwrap(), sealed);
-
-    let default_signed = run_input(
-        &dir,
-        &[
-            "sign",
-            "--detach",
-            "data.bin.jfc",
-            "--signature-output=migrated-default.sig",
-            "--jfcrypt-home=ring",
-            "--pass-fd=0",
-        ],
-        passphrase,
-    );
-    assert!(
-        default_signed.status.success(),
-        "{}",
-        String::from_utf8_lossy(&default_signed.stderr)
-    );
-    assert_eq!(
-        fs::read(dir.join("ring/public").join(&pin).with_extension("der")).unwrap(),
-        public
-    );
-    assert_eq!(
-        fs::read(dir.join("ring/private").join(&pin).with_extension("jfc")).unwrap(),
-        sealed
-    );
-    assert_eq!(
-        fs::read(dir.join("ring/trust").join(&pin)).unwrap(),
-        b"trusted\n"
-    );
-    assert_eq!(
-        keyring_db(&dir)
-            .query_row(
-                "SELECT value FROM metadata WHERE key = 'legacy-migrated'",
-                [],
-                |row| row.get::<_, String>(0),
-            )
-            .unwrap(),
-        "1"
-    );
-
-    fs::write(dir.join("ring/trust").join(&pin), b"untrusted\n").unwrap();
-    assert!(kr(
-        &dir,
-        &["verify", "--signature", "legacy.sig", "data.bin.jfc"]
-    )
-    .status
-    .success());
-
-    let database = dir.join("ring/keyring.sqlite");
-    fs::remove_file(&database).unwrap();
-    let missing = kr(&dir, &["list-keys"]);
-    assert!(!missing.status.success());
-    assert!(!database.exists());
-}
-
-#[test]
-fn armored_public_export_works_as_offline_verification_key() {
-    let (_tmp, dir) = temp();
-    let pin = setup_signed(&dir);
-    assert!(import_public(&dir).status.success());
-    assert!(kr(&dir, &["export-key", &pin, "-a", "--output=signer.asc"])
-        .status
-        .success());
-
-    let output = run(
-        &dir,
-        &[
-            "verify",
-            "--signature",
-            "data.bin.jfc.sig",
-            "data.bin.jfc",
-            "--verify-key=signer.asc",
-            &format!("--verify-key-fingerprint={pin}"),
-        ],
-    );
-    assert!(
-        output.status.success(),
-        "armored public export was not accepted: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
-#[test]
-fn armored_public_reimport_preserves_explicit_trust_boundary() {
-    let (_tmp, dir) = temp();
-    let pin = setup_signed(&dir);
-    assert!(import_public(&dir).status.success());
-    assert!(kr(&dir, &["export-key", &pin, "-a", "--output=signer.asc"])
-        .status
-        .success());
-
-    let imported = run(
-        &dir,
-        &["import-key", "signer.asc", "--jfcrypt-home=reimported"],
-    );
-    assert!(
-        imported.status.success(),
-        "armored public reimport failed: {}",
-        String::from_utf8_lossy(&imported.stderr)
-    );
-    let verify_args = ["verify", "--signature", "data.bin.jfc.sig", "data.bin.jfc"];
-    let output = run(
-        &dir,
-        &[verify_args.as_slice(), &["--jfcrypt-home=reimported"]].concat(),
-    );
-    assert!(!output.status.success(), "reimport must remain untrusted");
-    assert!(
-        run(&dir, &["trust-key", &pin, "--jfcrypt-home=reimported"],)
-            .status
-            .success()
-    );
-    let output = run(
-        &dir,
-        &[verify_args.as_slice(), &["--jfcrypt-home=reimported"]].concat(),
-    );
-    assert!(
-        output.status.success(),
-        "explicitly trusted reimport did not verify: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
-#[test]
-fn armored_private_export_works_as_standalone_signing_key() {
-    let (_tmp, dir) = temp();
-    setup_signed(&dir);
-    let passphrase = b"armored private export passphrase\n";
-    let generated = kr_input(
-        &dir,
-        &["keygen", "--keyring", "-m=1M", "-i=1", "--pass-fd=0"],
-        passphrase,
-    );
-    assert!(generated.status.success());
-    let pin = String::from_utf8_lossy(&generated.stderr)
-        .lines()
-        .find_map(|line| line.strip_prefix("Fingerprint: "))
-        .unwrap()
-        .trim()
-        .to_string();
-    assert!(
-        kr(&dir, &["export-key", &pin, "--output=armored-signer.pub"])
-            .status
-            .success()
-    );
-    assert!(kr(
-        &dir,
-        &[
-            "export-key",
-            "--secret",
-            &pin,
-            "-a",
-            "--output=armored-signer.key",
-        ],
-    )
-    .status
-    .success());
-
-    let signed = run_input(
-        &dir,
-        &[
-            "sign",
-            "--detach",
-            "data.bin.jfc",
-            "--signing-key=armored-signer.key",
-            "--signature-output=armored-private.sig",
-            "--pass-fd=0",
-        ],
-        passphrase,
-    );
-    assert!(
-        signed.status.success(),
-        "armored private export could not sign: {}",
-        String::from_utf8_lossy(&signed.stderr)
-    );
-    let output = run(
-        &dir,
-        &[
-            "verify",
-            "--signature",
-            "armored-private.sig",
-            "data.bin.jfc",
-            "--verify-key=armored-signer.pub",
-            &format!("--verify-key-fingerprint={pin}"),
-        ],
-    );
-    assert!(
-        output.status.success(),
-        "signature from armored private key did not verify: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
-#[test]
-fn armored_private_reimport_stores_decoded_container_and_identity() {
-    let (_tmp, dir) = temp();
-    setup_signed(&dir);
-    let passphrase = b"armored private reimport passphrase\n";
-    let generated = kr_input(
-        &dir,
-        &["keygen", "--keyring", "-m=1M", "-i=1", "--pass-fd=0"],
-        passphrase,
-    );
-    assert!(generated.status.success());
-    let pin = String::from_utf8_lossy(&generated.stderr)
-        .lines()
-        .find_map(|line| line.strip_prefix("Fingerprint: "))
-        .unwrap()
-        .trim()
-        .to_string();
-    assert!(
-        kr(&dir, &["export-key", &pin, "--output=reimport-signer.pub"])
-            .status
-            .success()
-    );
-    assert!(kr(
-        &dir,
-        &[
-            "export-key",
-            "--secret",
-            &pin,
-            "--output=original-private.key"
-        ],
-    )
-    .status
-    .success());
-    assert!(kr(
-        &dir,
-        &[
-            "export-key",
-            "--secret",
-            &pin,
-            "-a",
-            "--output=armored-private.key",
-        ],
-    )
-    .status
-    .success());
-
-    let imported = run_input(
-        &dir,
-        &[
-            "import-key",
-            "armored-private.key",
-            "--jfcrypt-home=reimported-private",
-            "--pass-fd=0",
-        ],
-        passphrase,
-    );
-    assert!(
-        imported.status.success(),
-        "armored private reimport failed: {}",
-        String::from_utf8_lossy(&imported.stderr)
-    );
-    let reimported = Connection::open(dir.join("reimported-private/keyring.sqlite"))
-        .unwrap()
-        .query_row(
-            "SELECT sealed_private FROM private_keys WHERE fingerprint = ?1",
-            (&pin,),
-            |row| row.get::<_, Vec<u8>>(0),
-        )
-        .unwrap();
-    assert_eq!(
-        fs::read(dir.join("original-private.key")).unwrap(),
-        reimported,
-        "keyring stored outer armor instead of the decoded protected container"
-    );
-
-    let signed = run_input(
-        &dir,
-        &[
-            "sign",
-            "--detach",
-            "data.bin.jfc",
-            &format!("--local-user={pin}"),
-            "--jfcrypt-home=reimported-private",
-            "--signature-output=reimported-private.sig",
-            "--pass-fd=0",
-        ],
-        passphrase,
-    );
-    assert!(
-        signed.status.success(),
-        "reimported private key could not sign: {}",
-        String::from_utf8_lossy(&signed.stderr)
-    );
-    let output = run(
-        &dir,
-        &[
-            "verify",
-            "--signature",
-            "reimported-private.sig",
-            "data.bin.jfc",
-            "--verify-key=reimport-signer.pub",
-            &format!("--verify-key-fingerprint={pin}"),
-        ],
-    );
-    assert!(output.status.success());
-}
-
-fn create_legacy_directories(root: &Path) {
-    for name in ["", "public", "private", "trust"] {
-        let path = if name.is_empty() {
-            root.to_path_buf()
-        } else {
-            root.join(name)
-        };
-        fs::create_dir(&path).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
-        }
-    }
-}
-
-fn write_legacy_public(root: &Path, fingerprint: &str, data: &[u8]) {
-    let path = root.join("public").join(fingerprint).with_extension("der");
-    fs::write(&path, data).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
-    }
-}
-
-fn write_legacy_private(root: &Path, fingerprint: &str, data: &[u8]) {
-    let path = root.join("private").join(fingerprint).with_extension("jfc");
-    fs::write(&path, data).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-    }
-}
-
-fn write_legacy_trust(root: &Path, fingerprint: &str, data: &[u8]) {
-    let path = root.join("trust").join(fingerprint);
-    fs::write(&path, data).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-    }
-}
-
-fn setup_legacy_private(dir: &Path) -> (String, Vec<u8>) {
-    setup_signed(dir);
-    let passphrase = b"legacy private migration passphrase\n".to_vec();
-    let generated = run_input(
-        dir,
-        &[
-            "keygen",
-            "--signing",
-            "protected",
-            "-m=1M",
-            "-i=1",
-            "--pass-fd=0",
-        ],
-        &passphrase,
-    );
-    assert!(generated.status.success());
-    let public = fs::read(dir.join("protected.pub")).unwrap();
-    let sealed = fs::read(dir.join("protected.key")).unwrap();
-    let pin = signing_fingerprint(&decode_public_key(&public).unwrap()).unwrap();
-    let root = dir.join("ring");
-    create_legacy_directories(&root);
-    write_legacy_public(&root, &pin, &public);
-    write_legacy_private(&root, &pin, &sealed);
-    let config = root.join("config");
-    fs::write(&config, format!("default-key={pin}\n")).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
-    }
-    (pin, passphrase)
-}
-
-fn default_sign(dir: &Path, output: &str, passphrase: &[u8]) -> std::process::Output {
-    run_input(
-        dir,
-        &[
-            "sign",
-            "--detach",
-            "data.bin.jfc",
-            &format!("--signature-output={output}"),
-            "--jfcrypt-home=ring",
-            "--pass-fd=0",
-        ],
-        passphrase,
-    )
-}
-
-fn default_key_state(dir: &Path) -> Option<String> {
-    keyring_db(dir)
-        .query_row(
-            "SELECT value FROM config WHERE key = 'default-key'",
-            [],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()
-        .unwrap()
-}
-
-#[test]
-fn deleting_guards_and_replacing_database_does_not_restore_revoked_trust() {
-    for attack in ["missing", "empty", "valid-incomplete"] {
-        let (_tmp, dir) = temp();
-        let pin = setup_signed(&dir);
-        let root = dir.join("ring");
-        create_legacy_directories(&root);
-        write_legacy_public(&root, &pin, &fs::read(dir.join("signer.pub")).unwrap());
-        write_legacy_trust(&root, &pin, b"trusted\n");
-        assert!(verify_with_keyring(&dir).status.success());
-        assert!(kr(&dir, &["untrust-key", &pin]).status.success());
-        assert!(!verify_with_keyring(&dir).status.success());
-
-        let database = root.join("keyring.sqlite");
-        let replacement = if attack == "valid-incomplete" {
-            let connection = keyring_db(&dir);
-            connection
-                .execute("DELETE FROM trust WHERE fingerprint = ?1", (&pin,))
-                .unwrap();
-            connection
-                .execute(
-                    "UPDATE metadata SET value = '0' WHERE key = 'legacy-migrated'",
-                    (),
-                )
-                .unwrap();
-            drop(connection);
-            Some(fs::read(&database).unwrap())
-        } else {
-            None
-        };
-        fs::remove_file(&database).unwrap();
-        fs::remove_file(root.join("migration-complete")).unwrap();
-        match attack {
-            "missing" => {}
-            "empty" => fs::write(&database, b"").unwrap(),
-            "valid-incomplete" => fs::write(&database, replacement.unwrap()).unwrap(),
-            _ => unreachable!(),
-        }
-        #[cfg(unix)]
-        if attack != "missing" {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&database, fs::Permissions::from_mode(0o600)).unwrap();
-        }
-
-        let output = verify_with_keyring(&dir);
-        assert!(
-            !output.status.success(),
-            "{attack}: revoked trust was restored: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert!(
-            String::from_utf8_lossy(&output.stderr)
-                .contains("refusing automatic legacy re-migration"),
-            "{attack}: unexpected error: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert!(
-            String::from_utf8_lossy(&output.stderr).contains("sqlite-keyring-migration-v1"),
-            "{attack}: recovery guidance is missing: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        if attack == "missing" {
-            assert!(!database.exists(), "{attack}");
-        } else {
-            assert_ne!(trust_state(&dir, &pin), Some(1), "{attack}");
-        }
-    }
-}
-
-#[test]
-fn completed_migration_never_reimports_revoked_trust_from_replacement_databases() {
-    for replacement in ["empty", "valid-incomplete"] {
-        let (_tmp, dir) = temp();
-        let pin = setup_signed(&dir);
-        let root = dir.join("ring");
-        create_legacy_directories(&root);
-        write_legacy_public(&root, &pin, &fs::read(dir.join("signer.pub")).unwrap());
-        write_legacy_trust(&root, &pin, b"trusted\n");
-        assert!(verify_with_keyring(&dir).status.success());
-        assert!(kr(&dir, &["untrust-key", &pin]).status.success());
-        assert!(!verify_with_keyring(&dir).status.success());
-
-        if replacement == "valid-incomplete" {
-            let donor = dir.join("donor");
-            create_legacy_directories(&donor);
-            write_legacy_public(&donor, &pin, &fs::read(dir.join("signer.pub")).unwrap());
-            write_legacy_trust(&donor, &pin, b"invalid-state\n");
-            let failed = run(&dir, &["list-keys", "--jfcrypt-home=donor"]);
-            assert!(!failed.status.success());
-            let donor_db = Connection::open(donor.join("keyring.sqlite")).unwrap();
-            let migrated: String = donor_db
-                .query_row(
-                    "SELECT value FROM metadata WHERE key = 'legacy-migrated'",
-                    [],
-                    |row| row.get(0),
-                )
-                .unwrap();
-            assert_eq!(migrated, "0");
-            fs::write(
-                root.join("keyring.sqlite"),
-                fs::read(donor.join("keyring.sqlite")).unwrap(),
-            )
-            .unwrap();
-        } else {
-            fs::write(root.join("keyring.sqlite"), b"").unwrap();
-        }
-
-        let output = verify_with_keyring(&dir);
-        assert!(
-            !output.status.success(),
-            "{replacement}: revoked trust was restored: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert_ne!(trust_state(&dir, &pin), Some(1), "{replacement}");
-    }
-}
-
-#[test]
-fn deleting_guards_and_replacing_database_does_not_revive_private_or_default_state() {
-    for attack in ["missing", "empty", "valid-incomplete"] {
-        let (_tmp, dir) = temp();
-        let (pin, passphrase) = setup_legacy_private(&dir);
-        assert!(kr(&dir, &["list-keys"]).status.success());
-        assert!(kr(&dir, &["delete-key", "--secret", &pin]).status.success());
-        assert!(kr(&dir, &["clear-default-key"]).status.success());
-        let missing_name = format!("missing-{attack}.sig");
-        assert!(!default_sign(&dir, &missing_name, &passphrase)
-            .status
-            .success());
-        assert!(!dir.join(missing_name).exists());
-
-        let database = dir.join("ring/keyring.sqlite");
-        let replacement = if attack == "valid-incomplete" {
-            let connection = keyring_db(&dir);
-            connection
-                .execute(
-                    "UPDATE metadata SET value = '0' WHERE key = 'legacy-migrated'",
-                    (),
-                )
-                .unwrap();
-            drop(connection);
-            Some(fs::read(&database).unwrap())
-        } else {
-            None
-        };
-        fs::remove_file(&database).unwrap();
-        fs::remove_file(dir.join("ring/migration-complete")).unwrap();
-        match attack {
-            "missing" => {}
-            "empty" => fs::write(&database, b"").unwrap(),
-            "valid-incomplete" => fs::write(&database, replacement.unwrap()).unwrap(),
-            _ => unreachable!(),
-        }
-        #[cfg(unix)]
-        if attack != "missing" {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&database, fs::Permissions::from_mode(0o600)).unwrap();
-        }
-
-        let revived_name = format!("revived-{attack}.sig");
-        let revived = default_sign(&dir, &revived_name, &passphrase);
-        assert!(
-            !revived.status.success(),
-            "{attack}: deleted private/default state was restored: {}",
-            String::from_utf8_lossy(&revived.stderr)
-        );
-        assert!(
-            String::from_utf8_lossy(&revived.stderr)
-                .contains("refusing automatic legacy re-migration"),
-            "{attack}: unexpected error: {}",
-            String::from_utf8_lossy(&revived.stderr)
-        );
-        assert!(!dir.join(revived_name).exists(), "{attack}");
-        if attack == "missing" {
-            assert!(!database.exists(), "{attack}");
-        } else {
-            assert!(private_blob(&dir, &pin).is_none(), "{attack}");
-            assert_eq!(default_key_state(&dir), None, "{attack}");
-        }
-    }
-}
-
-#[test]
-fn completed_migration_never_revives_deleted_private_or_default_state() {
-    for attack in ["empty", "reset", "delete"] {
-        let (_tmp, dir) = temp();
-        let (pin, passphrase) = setup_legacy_private(&dir);
-        assert!(kr(&dir, &["list-keys"]).status.success());
-        assert!(kr(&dir, &["delete-key", "--secret", &pin]).status.success());
-        assert!(kr(&dir, &["clear-default-key"]).status.success());
-        let missing_name = format!("missing-{attack}.sig");
-        assert!(!default_sign(&dir, &missing_name, &passphrase)
-            .status
-            .success());
-        assert!(!dir.join(missing_name).exists());
-
-        let database = dir.join("ring/keyring.sqlite");
-        match attack {
-            "empty" => fs::write(&database, b"").unwrap(),
-            "reset" => {
-                keyring_db(&dir)
-                    .execute(
-                        "UPDATE metadata SET value = '0' WHERE key = 'legacy-migrated'",
-                        (),
-                    )
-                    .unwrap();
-            }
-            "delete" => {
-                keyring_db(&dir)
-                    .execute("DELETE FROM metadata WHERE key = 'legacy-migrated'", ())
-                    .unwrap();
-            }
-            _ => unreachable!(),
-        }
-
-        let revived_name = format!("revived-{attack}.sig");
-        let revived = default_sign(&dir, &revived_name, &passphrase);
-        assert!(
-            !revived.status.success(),
-            "{attack}: deleted private/default state was restored: {}",
-            String::from_utf8_lossy(&revived.stderr)
-        );
-        assert!(!dir.join(revived_name).exists(), "{attack}");
-        assert!(private_blob(&dir, &pin).is_none(), "{attack}");
-        assert_eq!(default_key_state(&dir), None, "{attack}");
-    }
-}
-
-#[test]
-fn incomplete_migration_without_sentinel_can_be_repaired_and_retried() {
-    let (_tmp, dir) = temp();
-    let pin = setup_signed(&dir);
-    let root = dir.join("ring");
-    create_legacy_directories(&root);
-    write_legacy_public(&root, &pin, &fs::read(dir.join("signer.pub")).unwrap());
-    write_legacy_trust(&root, &pin, b"invalid-state\n");
-    assert!(!kr(&dir, &["list-keys"]).status.success());
-    assert!(!root.join("migration-complete").exists());
-
-    write_legacy_trust(&root, &pin, b"trusted\n");
-    let listing = kr(&dir, &["list-keys"]);
-    assert!(
-        listing.status.success(),
-        "repair and retry failed: {}",
-        String::from_utf8_lossy(&listing.stderr)
-    );
-    assert!(root.join("migration-complete").is_file());
-    assert!(verify_with_keyring(&dir).status.success());
-}
-
-fn migration_state(dir: &Path) -> Option<String> {
-    keyring_db(dir)
-        .query_row(
-            "SELECT value FROM metadata WHERE key = 'legacy-migrated'",
-            [],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()
-        .unwrap()
-}
-
-fn rewrite_sealed_header(data: &[u8], mutate: impl Fn(&mut Header)) -> Vec<u8> {
-    let mut cursor = Cursor::new(data);
-    let mut header = parse_header(&mut cursor).unwrap();
-    let payload_offset = cursor.position() as usize;
-    mutate(&mut header);
-    let mut rewritten = Vec::new();
-    write_header(&mut rewritten, &header).unwrap();
-    rewritten.extend_from_slice(&data[payload_offset..]);
-    rewritten
-}
-
-fn rewrite_stream_header_length(data: &[u8]) -> Vec<u8> {
-    let header_end = data.iter().position(|byte| *byte == b'\n').unwrap() + 1;
-    let compact: Vec<u8> = data[header_end..]
-        .iter()
-        .filter(|byte| **byte != b'\r' && **byte != b'\n')
-        .copied()
-        .collect();
-    let mut decoded = B64.decode(&compact).unwrap();
-    decoded[0] = HEADER_LEN as u8 - 1;
-    let mut rewritten = data[..header_end].to_vec();
-    rewritten.extend_from_slice(B64.encode(decoded).as_bytes());
-    rewritten.push(b'\n');
-    rewritten
-}
-
-#[test]
-fn malformed_private_containers_abort_migration_without_completion() {
-    let mut failures = Vec::new();
-    for attack in [
-        "truncated-json",
-        "header-only",
-        "truncated-payload",
-        "trailing-garbage",
-        "invalid-salt",
-        "wrong-kdf",
-        "bad-stream-header",
-    ] {
-        let (_tmp, dir) = temp();
-        let (pin, _) = setup_legacy_private(&dir);
-        let valid = fs::read(dir.join("protected.key")).unwrap();
-        let malformed = match attack {
-            "truncated-json" => b"{\"truncated\":".to_vec(),
-            "header-only" => {
-                let end = valid.iter().position(|byte| *byte == b'\n').unwrap() + 1;
-                valid[..end].to_vec()
-            }
-            "truncated-payload" => valid[..valid.len() - 2].to_vec(),
-            "trailing-garbage" => [valid, b"!".to_vec()].concat(),
-            "invalid-salt" => rewrite_sealed_header(&valid, |header| {
-                header.kdf.salt = "not-base64!".to_string();
-            }),
-            "wrong-kdf" => rewrite_sealed_header(&valid, |header| {
-                header.kdf.algorithm = "none".to_string();
-            }),
-            "bad-stream-header" => rewrite_stream_header_length(&valid),
-            _ => unreachable!(),
-        };
-        write_legacy_private(&dir.join("ring"), &pin, &malformed);
-        let listing = kr(&dir, &["list-keys"]);
-        let migrated = migration_state(&dir);
-        let private_present = private_blob(&dir, &pin).is_some();
-        let default_present = default_key_state(&dir).is_some();
-        let sentinel_present = dir.join("ring/migration-complete").exists();
-        if listing.status.success()
-            || migrated != Some("0".to_string())
-            || private_present
-            || default_present
-            || sentinel_present
-        {
-            failures.push(format!(
-                "{attack}(rc={}, migrated={migrated:?}, private={private_present}, default={default_present}, sentinel={sentinel_present})",
-                listing.status.code().unwrap_or(-1)
-            ));
-        }
-    }
-    assert!(
-        failures.is_empty(),
-        "malformed migrations accepted: {failures:?}"
-    );
-}
-
-#[test]
-fn import_keypair_accepts_valid_binary_protected_container() {
-    let (_tmp, dir) = temp();
-    let signing_key = generate_signing_key().unwrap();
-    let public = verifying_key(&signing_key);
-    let public_der = encode_public_key(&public).unwrap();
-    let options = Options {
-        format: Format::Binary,
-        argon2_memory: 1024,
-        argon2_time: 1,
-        argon2_threads: 1,
-    };
-    let sealed =
-        protect_private_key(&signing_key, b"binary protected container", Some(&options)).unwrap();
-    let ring = Keyring::new(&dir.join("ring"));
-    let pin = ring.import_keypair(&public_der, &sealed).unwrap();
-    assert_eq!(pin, signing_fingerprint(&public).unwrap());
-    assert_eq!(ring.read_private(&pin).unwrap(), sealed);
-}
-
-#[test]
-fn attached_decrypt_auto_names_binary_and_armored_outputs() {
-    let (_tmp, dir) = temp();
-    let pin = setup_signed(&dir);
-    for armored in [false, true] {
-        let mut sign_args = vec![
-            "sign",
-            "--attached",
-            "data.bin.jfc",
-            "--signing-key=signer.key",
-        ];
-        if armored {
-            sign_args.push("-a");
-        }
-        let signed = run(&dir, &sign_args);
-        assert!(
-            signed.status.success(),
-            "attached signing failed: {}",
-            String::from_utf8_lossy(&signed.stderr)
-        );
-        let input_name = if armored {
-            "data.bin.jfc.signed.asc"
-        } else {
-            "data.bin.jfc.signed"
-        };
-        assert!(dir.join(input_name).is_file());
-        if dir.join("data.bin").exists() {
-            fs::remove_file(dir.join("data.bin")).unwrap();
-        }
-        let pin_arg = format!("--verify-key-fingerprint={pin}");
-        let output = run(
-            &dir,
-            &[
-                "decrypt",
-                input_name,
-                "-k=k.key",
-                "--verify-key=signer.pub",
-                &pin_arg,
-            ],
-        );
-        assert!(
-            output.status.success(),
-            "auto-named attached decrypt failed for {input_name}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert_eq!(
-            fs::read(dir.join("data.bin")).unwrap(),
-            b"keyring integration plaintext"
-        );
-    }
-}
-
-#[test]
-fn keyring_keygen_name_is_available() {
-    let (_tmp, dir) = temp();
-    let output = run_input(
-        &dir,
-        &[
-            "keygen",
-            "--keyring",
-            "-m=1M",
-            "-i=1",
-            "--pass-fd=0",
-            "--jfcrypt-home=ring",
-        ],
-        b"keyring keygen passphrase\n",
-    );
-    assert!(
-        output.status.success(),
-        "--keyring-keygen failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_ok(&listing, "list raced identities");
+    assert_eq!(String::from_utf8_lossy(&listing.stdout).lines().count(), 4);
 }

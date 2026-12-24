@@ -24,6 +24,11 @@
   encryption-key possession.
 - Signing-key import never grants trust; explicit full-fingerprint trust and
   revocation fail closed.
+- Identity bundles bind one independently generated ML-DSA-87 signing key and
+  one X-Wing encryption key under a domain-separated 128-hex identity
+  fingerprint; changing either component changes the identity.
+- Sealed private identity containers are authenticated as a whole, so the
+  signing/encryption key association cannot be modified without detection.
 - Bound restores verify exact consumed ciphertext before accepting plaintext
   output.
 - ML-KEM implicit rejection prevents decapsulation oracles.
@@ -77,9 +82,9 @@
   representation changes such as re-encoding the same payload remain possible;
   use bound signatures when exact artifact bytes or creator authenticity are
   required.
-- There is no automatic X-Wing encryption-key rotation mechanism; generate new
-  encryption keys and re-encrypt if a KEM key is compromised. ML-DSA trust can
-  be revoked explicitly with `untrust-key`.
+- There is no automatic identity rotation mechanism; generate a new identity
+  and re-encrypt if an identity key is compromised. Verification trust can be
+  revoked explicitly with `untrust-key`.
 - The `rust-argon2` crate does not zeroize its internal scratch memory; pending
   an upstream fix or migration to RustCrypto `argon2` when its `parallel`
   feature reaches stable.

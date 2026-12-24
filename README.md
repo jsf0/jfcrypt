@@ -6,6 +6,11 @@ jfcrypt uses AES-256-GCM in 1 MiB segments (Tink Streaming AEAD) and streams
 data with constant memory. It supports passphrase, raw-key/keyfile, and X-Wing
 hybrid post-quantum encryption, with optional ML-DSA-87 creator signatures.
 
+Keys are managed as **identities**: one ML-DSA-87 signing keypair and one
+X-Wing encryption keypair stored together in a structured public bundle and a
+passphrase-encrypted private bundle. jfcrypt selects the right key for each
+operation from the identity bundle.
+
 ## Install
 
 ```bash
@@ -53,43 +58,109 @@ require signature verification.
 |---|---|---|
 | Passphrase | Interactive use or scripted backups | `jfcrypt encrypt backup.tar` |
 | Raw key / keyfile | A pre-shared 32-byte key | `jfcrypt encrypt --keyfile=raw.key backup.tar` |
-| X-Wing hybrid post-quantum | Public-key encryption with X25519 + ML-KEM-768 | `jfcrypt encrypt --pubkey=backup.pub backup.tar` |
+| Identity (X-Wing + ML-DSA-87) | Public-key encryption and authenticated identity operations | `jfcrypt encrypt --pubkey=backup.pub backup.tar` |
 
-A keyfile contains either 32 raw bytes or a base64-encoded 32-byte key. X-Wing
-private keys are passphrase-encrypted by default; `--no-passphrase` disables
-that protection for key generation when automation requires it.
+A keyfile contains either 32 raw bytes or a base64-encoded 32-byte key.
+Identity private bundles are passphrase-encrypted by default;
+`--no-passphrase` disables that protection for identity generation when
+automation requires it. Standalone raw key generation is still available with
+`keygen --encryption` (X-Wing only) and `keygen --signing` (ML-DSA-87 only).
 
 Passphrases are read from `--pass-fd=N`, then `JFCRYPT_PASSPHRASE`, then an
 interactive prompt. For scripts, prefer `--pass-fd` to avoid shell history and
 environment-variable exposure.
 
-## Common workflows
-
-### Stream data through pipes
+## Identities
 
 ```bash
-# Encrypt a tar stream
-tar cf - . | jfcrypt encrypt > backup.jfc
-
-# Decrypt to stdout and extract it
-jfcrypt decrypt < backup.jfc | tar xf - -C /restore
-```
-
-### Encrypt to a pinned X-Wing public key
-
-```bash
+# Generate NAME.pub (public identity JSON) and NAME.key.
+# NAME.key is a passphrase-encrypted private identity container.
 jfcrypt keygen backup
 
-# Replace FINGERPRINT with the value printed by keygen, verified out-of-band.
+# Public identity file: use it for encryption and signature verification.
 jfcrypt encrypt --pubkey=backup.pub \
-  --pubkey-fingerprint=FINGERPRINT backup.tar
+  --pubkey-fingerprint=IDENTITY_FINGERPRINT backup.tar
+jfcrypt verify backup.tar.jfc.sig backup.tar.jfc \
+  --verify-key=backup.pub \
+  --verify-key-fingerprint=IDENTITY_FINGERPRINT
 
+# Private identity file: use it for decryption and signing.
 jfcrypt decrypt --privkey=backup.key backup.tar.jfc
+jfcrypt sign --detach backup.tar.jfc --signing-key=backup.key
 ```
 
-Public key files are unsigned. Always verify the fingerprint independently;
-`--pubkey-fingerprint` makes a substituted key file fail before output is
-written. Colons and letter case are optional in the pin.
+An identity public bundle is a strict JSON document:
+
+```json
+{
+  "format": "jfcrypt-identity",
+  "version": 1,
+  "signing": {"algorithm": "ML-DSA-87", "public_key": "..."},
+  "encryption": {"algorithm": "X-Wing", "public_key": "..."}
+}
+```
+
+The private identity document has the same structure with `seed` fields and is
+encrypted as a whole in the existing jfcrypt passphrase container when written
+by `keygen`. The identity fingerprint is 128-hex SHA-512 over a domain-separated
+encoding of both decoded public keys.
+
+- `--pubkey` / `--privkey` select the encryption component from an identity
+  bundle (and still accept standalone X-Wing key files).
+- `--signing-key` / `--verify-key` select the ML-DSA-87 component from an
+  identity bundle (and still accept standalone signing key files).
+- `--pubkey-fingerprint` and `--verify-key-fingerprint` pin the full identity
+  fingerprint when the supplied file is an identity bundle.
+
+`encrypt` can combine a recipient public identity with a sender private
+identity in one pass:
+
+```bash
+jfcrypt encrypt backup.tar \
+  --pubkey=recipient.pub --signing-key=sender.key \
+  --signed-output=backup.tar.jfc.signed
+```
+
+### Keyring
+
+The local keyring stores whole identities: canonical public bundle, optional
+sealed private bundle, verification trust, and default identity metadata.
+Public operations do not require a passphrase; a private identity is decrypted
+only when signing or decrypting.
+
+```bash
+# Generate and store an identity directly in the keyring.
+jfcrypt keygen --keyring
+
+# Import an identity public or private bundle.
+jfcrypt import-key backup.pub
+jfcrypt import-key backup.key          # prompts for the identity passphrase
+
+jfcrypt trust-key IDENTITY_FINGERPRINT
+jfcrypt list-keys
+jfcrypt verify backup.tar.jfc.sig backup.tar.jfc
+
+# Encrypt to a keyring identity by identity or encryption fingerprint.
+jfcrypt encrypt --recipient=IDENTITY_FINGERPRINT backup.tar
+
+# Select an own identity from the keyring for signing or decryption.
+jfcrypt sign --detach backup.tar.jfc --local-user=IDENTITY_FINGERPRINT
+jfcrypt decrypt --local-user=IDENTITY_FINGERPRINT backup.tar.jfc
+```
+
+`default-key` sets the default private identity; it is used by signing and, when
+no explicit key source is given, by decryption. `--local-user` overrides it for
+one operation. Importing a key never grants trust, and revoked trust fails
+closed.
+
+Attached and keyring-based restores require creator signatures by default.
+Stripped envelopes and unsigned files named `.signed` or `.signed.asc` fail
+before plaintext output. For an intentional legacy AEAD-only restore or
+verification, pass `--allow-unsigned`; successful output is labelled
+`AEAD only; no creator signature checked`. The flag does not bypass attached
+or explicitly requested detached signature verification. See the
+[signing and keyring guide](docs/SIGNING.md) for attached signatures, bound
+restore, trust management, and keyring commands.
 
 ### Other useful options
 
@@ -115,42 +186,15 @@ For the complete command and option reference, run `jfcrypt --help` or
 | `-i=N`, `--iterations=N` | Argon2 iteration count (default: `3`) |
 | `-k=PATH`, `--keyfile=PATH` | Use a raw key or keyfile instead of a passphrase |
 | `--pass-fd=N`, `--passphrase-fd=N` | Read a passphrase from file descriptor `N` |
-| `--pubkey-fingerprint=FP` | Require the X-Wing public key to match `FP` |
+| `--pubkey-fingerprint=FP` | Require the supplied identity (or X-Wing key) to match `FP` |
+| `--recipient=ID` | Encrypt to an identity stored in the local keyring |
 | `--require-signature`, `--signature=PATH` | Require a detached signature during file decryption |
 | `--allow-unsigned` | Explicitly permit legacy AEAD-only decrypt/verify; output is labelled that no creator signature was checked |
 
-## Signatures and keyring
-
-ML-DSA-87 signing keys are independent of X-Wing encryption keys. Detached
-signatures cover the exact ciphertext bytes; attached containers carry the
-signature with the ciphertext. Use `jfcrypt keygen --keyring` to generate a
-protected keyring signing key.
-
-```bash
-jfcrypt keygen --signing signer
-jfcrypt sign --detach backup.tar.jfc --signing-key=signer.key
-
-jfcrypt verify backup.tar.jfc.sig backup.tar.jfc \
-  --verify-key=signer.pub \
-  --verify-key-fingerprint=FULL_128_HEX_SPKI_SHA512
-```
-
-Offline verification requires both the public key and its full fingerprint.
-Importing a key into the local keyring does not grant trust.
-
-Attached and keyring-based restores require creator signatures by default.
-Stripped envelopes and unsigned files named `.signed` or `.signed.asc` fail
-before plaintext output. For an intentional legacy AEAD-only restore or
-verification, pass `--allow-unsigned`; successful output is labelled
-`AEAD only; no creator signature checked`. The flag does not bypass attached
-or explicitly requested detached signature verification. See the
-[signing and keyring guide](docs/SIGNING.md) for attached signatures, bound
-restore, trust management, and keyring commands.
-
 ## Library and security
 
-- [Library API guide](docs/LIBRARY.md) — encryption, key sources, streaming,
-  verification, and key generation examples.
+- [Library API guide](docs/LIBRARY.md) — encryption, key sources, identity
+  bundles, streaming, verification, and key generation examples.
 - [Security guide](docs/SECURITY.md) — primitives, security properties,
   operational notes, and known limitations.
 - [Security audit](SECURITY_AUDIT.md) — detailed findings and validation results.

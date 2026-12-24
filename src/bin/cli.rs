@@ -40,7 +40,9 @@ const OPTION_IDS: &[&str] = &[
     "pubkey",
     "pubkey-fingerprint",
     "privkey",
+    "recipient",
     "no-passphrase",
+    "encryption-mode",
     "passphrase-fd",
     "output",
     "signing-key",
@@ -149,7 +151,9 @@ fn opts_from_matches(matches: &ArgMatches) -> Result<CliOpts, String> {
         pubkey_file: string_option(matches, "pubkey"),
         pubkey_fingerprint: string_option(matches, "pubkey-fingerprint"),
         privkey_file: string_option(matches, "privkey"),
+        recipient: string_option(matches, "recipient"),
         no_passphrase: flag_option(matches, "no-passphrase"),
+        encryption_mode: flag_option(matches, "encryption-mode"),
         passphrase_fd: fd_option(matches, "passphrase-fd"),
         output_file: string_option(matches, "output"),
         signing_key_file: string_option(matches, "signing-key"),
@@ -307,6 +311,7 @@ pub(crate) fn cli() -> Command {
                     value("pubkey", "pubkey"),
                     value("pubkey-fingerprint", "pubkey-fingerprint"),
                     value("privkey", "privkey"),
+                    value("recipient", "recipient"),
                     passphrase_fd_arg(),
                     output_arg(),
                     value("signing-key", "signing-key"),
@@ -326,6 +331,7 @@ pub(crate) fn cli() -> Command {
                     keyfile_arg(),
                     passphrase_fd_arg(),
                     value("pubkey", "pubkey"),
+                    local_user_arg(),
                     output_arg(),
                     flag("require-signature", "require-signature"),
                     value("signature", "signature"),
@@ -343,6 +349,7 @@ pub(crate) fn cli() -> Command {
                     keyfile_arg(),
                     passphrase_fd_arg(),
                     value("pubkey", "pubkey"),
+                    local_user_arg(),
                     output_arg(),
                     flag("require-signature", "require-signature"),
                     value("verify-key", "verify-key"),
@@ -387,7 +394,7 @@ pub(crate) fn cli() -> Command {
         )
         .subcommand(
             Command::new("keygen")
-                .about("Generate an encryption or signing key")
+                .about("Generate an identity (ML-DSA-87 signing + X-Wing encryption keypairs)")
                 .args(vec![
                     memory_arg(),
                     iterations_arg(),
@@ -395,18 +402,19 @@ pub(crate) fn cli() -> Command {
                     passphrase_fd_arg(),
                     flag("signing-mode", "signing"),
                     flag("keyring-mode", "keyring"),
+                    flag("encryption-mode", "encryption"),
                     value("jfcrypt-home", "jfcrypt-home"),
                 ])
                 .group(
                     ArgGroup::new("keygen-mode")
-                        .args(["signing-mode", "keyring-mode"])
+                        .args(["signing-mode", "keyring-mode", "encryption-mode"])
                         .multiple(false),
                 )
                 .arg(files(1, false)),
         )
         .subcommand(
             Command::new("import-key")
-                .about("Import a signing key into the local keyring")
+                .about("Import a public or private identity bundle into the local keyring")
                 .args(vec![
                     memory_arg(),
                     iterations_arg(),
@@ -417,9 +425,8 @@ pub(crate) fn cli() -> Command {
         )
         .subcommand(
             Command::new("export-key")
-                .about("Export a public or protected private signing key")
+                .about("Export a public or protected private identity bundle")
                 .args(vec![
-                    base64_arg(),
                     output_arg(),
                     value("jfcrypt-home", "jfcrypt-home"),
                     flag("secret-mode", "secret"),
@@ -428,7 +435,7 @@ pub(crate) fn cli() -> Command {
         )
         .subcommand(
             Command::new("list-keys")
-                .about("List signing keys and trust")
+                .about("List identities and verification trust")
                 .args(vec![
                     value("jfcrypt-home", "jfcrypt-home"),
                     flag("secret-mode", "secret"),
@@ -436,30 +443,30 @@ pub(crate) fn cli() -> Command {
         )
         .subcommand(
             Command::new("trust-key")
-                .about("Explicitly trust a signing key")
+                .about("Explicitly trust an identity for signature verification")
                 .arg(value("jfcrypt-home", "jfcrypt-home"))
                 .arg(files(1, true)),
         )
         .subcommand(
             Command::new("untrust-key")
-                .about("Revoke local signing-key trust")
+                .about("Revoke local identity verification trust")
                 .arg(value("jfcrypt-home", "jfcrypt-home"))
                 .arg(files(1, true)),
         )
         .subcommand(
             Command::new("default-key")
-                .about("Set the default private signing key")
+                .about("Set the default private identity")
                 .arg(value("jfcrypt-home", "jfcrypt-home"))
                 .arg(files(1, true)),
         )
         .subcommand(
             Command::new("clear-default-key")
-                .about("Clear the default signing-key selection")
+                .about("Clear the default identity selection")
                 .arg(value("jfcrypt-home", "jfcrypt-home")),
         )
         .subcommand(
             Command::new("delete-key")
-                .about("Delete public or private signing-key material")
+                .about("Delete public or private identity material")
                 .args(vec![
                     value("jfcrypt-home", "jfcrypt-home"),
                     flag("secret-mode", "secret"),

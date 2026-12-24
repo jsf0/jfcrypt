@@ -93,6 +93,41 @@ pub(crate) fn expand_decapsulation_key(
     (dk, sk_x, pk_m_bytes, pk_x_bytes)
 }
 
+/// Derive the canonical 1216-byte X-Wing public key from a 32-byte seed.
+pub fn public_key_from_seed(seed: &[u8; 32]) -> Vec<u8> {
+    let (_dk, mut sk_x, pk_m_bytes, pk_x) = expand_decapsulation_key(seed);
+    let mut pk = Vec::with_capacity(XWING_PUBLIC_KEY_LEN);
+    pk.extend_from_slice(&pk_m_bytes);
+    pk.extend_from_slice(&pk_x);
+    sk_x.zeroize();
+    pk
+}
+
+/// Validate an encoded X-Wing public key: exact length plus the FIPS 203
+/// section 7.2 ML-KEM-768 modulus check (RustCrypto reduces noncanonical
+/// 12-bit coefficients modulo q while decoding, so compare the re-encoding).
+pub fn validate_public_key(pub_bytes: &[u8]) -> Result<()> {
+    if pub_bytes.len() != XWING_PUBLIC_KEY_LEN {
+        return Err(Error::invalid_public_key(format!(
+            "X-Wing public key must be {} bytes, got {}",
+            XWING_PUBLIC_KEY_LEN,
+            pub_bytes.len()
+        )));
+    }
+    let pk_m = &pub_bytes[..MLKEM_ENCAP_KEY_LEN];
+    let encoded: Encoded<<MlKem768 as KemCore>::EncapsulationKey> = Encoded::<
+        <MlKem768 as KemCore>::EncapsulationKey,
+    >::try_from(pk_m)
+    .map_err(|e| Error::invalid_public_key(format!("invalid ML-KEM-768 encapsulation key: {e}")))?;
+    let key = <MlKem768 as KemCore>::EncapsulationKey::from_bytes(&encoded);
+    if key.as_bytes().as_slice() != pk_m {
+        return Err(Error::invalid_public_key(
+            "non-canonical ML-KEM-768 encapsulation key modulus",
+        ));
+    }
+    Ok(())
+}
+
 /// Generate a new X-Wing keypair.
 ///
 /// Returns `(sk, pk)` where `sk` is a 32-byte seed and `pk` is 1216 bytes.

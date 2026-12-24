@@ -28,6 +28,12 @@ pub enum Error {
     InvalidPrivateKey(String),
     #[error("jfcrypt: invalid keyring{}", fmt_msg(.0))]
     InvalidKeyring(String),
+    #[error("jfcrypt: invalid identity{}", fmt_msg(.0))]
+    InvalidIdentity(String),
+    #[error("jfcrypt: malformed fingerprint: identity fingerprint requires 128 hex digits (64 bytes), optional ':' separators: {0}")]
+    MalformedIdentityFingerprint(String),
+    #[error("jfcrypt: identity fingerprint mismatch: expected {expected}, got {actual} -- refusing to use identity")]
+    IdentityFingerprintMismatch { expected: String, actual: String },
     #[error("jfcrypt: invalid armor{}", fmt_msg(.0))]
     InvalidArmor(String),
     #[error("jfcrypt: invalid signature packet{}", fmt_msg(.0))]
@@ -96,6 +102,12 @@ impl Error {
     }
     pub fn invalid_keyring<S: Into<String>>(msg: S) -> Self {
         Error::InvalidKeyring(msg.into())
+    }
+    pub fn invalid_identity<S: Into<String>>(msg: S) -> Self {
+        Error::InvalidIdentity(msg.into())
+    }
+    pub fn malformed_identity_fingerprint<S: Into<String>>(msg: S) -> Self {
+        Error::MalformedIdentityFingerprint(msg.into())
     }
     pub fn invalid_armor<S: Into<String>>(msg: S) -> Self {
         Error::InvalidArmor(msg.into())

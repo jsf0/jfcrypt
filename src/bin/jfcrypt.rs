@@ -15,6 +15,7 @@ use clap::parser::ValueSource;
 use clap::{Arg, ArgAction, ArgMatches};
 use zeroize::{Zeroize, Zeroizing};
 
+use jfcrypt::identity::{looks_like_private_identity_json, Identity, PublicIdentity};
 use jfcrypt::{
     decrypt, encrypt, fingerprint, generate_key_pair, parse_header, verify_file, verify_serial,
     EncryptingWriter, Format, KeySource, Options, DEFAULT_ARGON2_MEMORY, DEFAULT_ARGON2_THREADS,
@@ -24,12 +25,13 @@ use jfcrypt::{
 const SEALED_EXT: &str = ".jfc";
 // Direct X-Wing key documents are small, fixed-format files. Keep the same
 // bounded, non-symlink loading discipline as keyfile and signing-key loads.
-const XWING_PUBLIC_KEY_FILE_CAP: usize = 8192;
+const XWING_PUBLIC_KEY_FILE_CAP: usize = 16 * 1024;
 const XWING_PRIVATE_KEY_FILE_CAP: usize = 1024 * 1024;
 // The parent extends this grammar with the M3 policy option. Keep the
 // submodule's original entry points available without dead-code warnings.
 #[allow(dead_code)]
 mod cli;
+mod identity_cli;
 mod keyring_cli;
 mod signing_cli;
 const PASSPHRASE_ENV_VAR: &str = "JFCRYPT_PASSPHRASE";
@@ -70,7 +72,9 @@ struct CliOpts {
     pubkey_file: Option<String>,
     pubkey_fingerprint: Option<String>,
     privkey_file: Option<String>,
+    recipient: Option<String>,
     no_passphrase: bool,
+    encryption_mode: bool,
     passphrase_fd: Option<i32>,
     output_file: Option<String>,
     signing_key_file: Option<String>,
@@ -137,6 +141,7 @@ fn canonical_option(option: &str) -> &str {
         "-u" => "--local-user",
         "-o" => "--output",
         "--pass-fd" => "--passphrase-fd",
+        "--encryption-mode" => "--encryption",
         other => other,
     }
 }
@@ -152,6 +157,7 @@ fn allowed_options(command: &str) -> Option<&'static [&'static str]> {
             "--pubkey-fingerprint",
             // Checked below for a more specific error.
             "--privkey",
+            "--recipient",
             "--passphrase-fd",
             "--output",
             "--signing-key",
@@ -167,6 +173,7 @@ fn allowed_options(command: &str) -> Option<&'static [&'static str]> {
             "--passphrase-fd",
             // Checked below for a more specific error.
             "--pubkey",
+            "--local-user",
             "--output",
             "--require-signature",
             "--allow-unsigned",
@@ -181,6 +188,7 @@ fn allowed_options(command: &str) -> Option<&'static [&'static str]> {
             "--passphrase-fd",
             // These have command-specific diagnostics below.
             "--pubkey",
+            "--local-user",
             "--output",
             "--require-signature",
             "--allow-unsigned",
@@ -194,6 +202,7 @@ fn allowed_options(command: &str) -> Option<&'static [&'static str]> {
             "--keyfile",
             "--passphrase-fd",
             // These have command-specific diagnostics below.
+            "--local-user",
             "--output",
             "--require-signature",
             "--signature",
@@ -233,6 +242,7 @@ fn allowed_options(command: &str) -> Option<&'static [&'static str]> {
             "--iterations",
             "--no-passphrase",
             "--passphrase-fd",
+            "--encryption",
         ],
         "--keyring-keygen" | "--import" => &[
             "--memory",
@@ -278,7 +288,9 @@ const PARSER_OPTION_IDS: &[&str] = &[
     "pubkey",
     "pubkey-fingerprint",
     "privkey",
+    "recipient",
     "no-passphrase",
+    "encryption-mode",
     "passphrase-fd",
     "output",
     "signing-key",
@@ -350,7 +362,9 @@ fn parser_opts(matches: &ArgMatches) -> Result<CliOpts, String> {
         pubkey_file: cli_string(matches, "pubkey"),
         pubkey_fingerprint: cli_string(matches, "pubkey-fingerprint"),
         privkey_file: cli_string(matches, "privkey"),
+        recipient: cli_string(matches, "recipient"),
         no_passphrase: cli_flag(matches, "no-passphrase"),
+        encryption_mode: cli_flag(matches, "encryption-mode"),
         passphrase_fd: cli_fd(matches, "passphrase-fd"),
         output_file: cli_string(matches, "output"),
         signing_key_file: cli_string(matches, "signing-key"),
@@ -496,23 +510,9 @@ fn keyring_root_has_state(root: &Path) -> bool {
         "keyring.sqlite",
         "keyring.sqlite-journal",
         "keyring.sqlite-wal",
-        "migration-complete",
-        "sqlite-keyring-migration-v1",
-        "config",
     ] {
         match fs::symlink_metadata(root.join(name)) {
             Ok(_) => return true,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(_) => return true,
-        }
-    }
-    for name in ["public", "private", "trust"] {
-        match fs::read_dir(root.join(name)) {
-            Ok(mut entries) => {
-                if entries.next().is_some() {
-                    return true;
-                }
-            }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(_) => return true,
         }
@@ -573,8 +573,19 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if key_flag_count > 1 {
         return Err("--keyfile, --pubkey, and --privkey are mutually exclusive".into());
     }
+    if co.recipient.is_some()
+        && (co.pubkey_file.is_some() || co.keyfile.is_some() || co.privkey_file.is_some())
+    {
+        return Err("--recipient cannot be combined with --pubkey, --keyfile, or --privkey".into());
+    }
     if co.pubkey_fingerprint.is_some() && co.pubkey_file.is_none() {
         return Err("--pubkey-fingerprint requires --pubkey".into());
+    }
+    if matches!(command.as_str(), "--decrypt" | "--verify" | "--verify-aead")
+        && co.local_user.is_some()
+        && (co.privkey_file.is_some() || co.keyfile.is_some())
+    {
+        return Err("--local-user cannot be combined with --privkey or --keyfile".into());
     }
     if matches!(command.as_str(), "--verify" | "-V" | "--verify-aead")
         && (co.require_signature || co.signature_file.is_some())
@@ -952,7 +963,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .first()
                 .cloned()
                 .unwrap_or_else(|| "jfcrypt".to_string());
-            run_keygen(&key_name, &opts, co.no_passphrase, co.passphrase_fd)?;
+            if co.encryption_mode {
+                run_keygen(&key_name, &opts, co.no_passphrase, co.passphrase_fd)?;
+            } else {
+                identity_cli::run_identity_keygen(
+                    &key_name,
+                    &opts,
+                    co.no_passphrase,
+                    co.passphrase_fd,
+                )?;
+            }
         }
         "--signing-keygen" => {
             if co.positional.len() > 1 {
@@ -1293,10 +1313,48 @@ fn do_encrypt<R: Read, W: Write>(
     co: &CliOpts,
     opts: &Options,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(recipient) = &co.recipient {
+        let (identity_id, public) = keyring_cli::recipient_public_identity(co, recipient)?;
+        let mut ks = public.encryption_key_source()?;
+        encrypt(&mut dst, &mut src, &mut ks, Some(opts))?;
+        eprintln!(
+            "Encrypted to identity {identity_id} with encryption fingerprint {}",
+            public.encryption_fingerprint()
+        );
+        return Ok(());
+    }
     if let Some(path) = &co.pubkey_file {
         let data = signing_cli::read_capped_regular_file(path, XWING_PUBLIC_KEY_FILE_CAP)
             .map_err(|e| format!("failed to read public key: {e}"))?;
-        let s = std::str::from_utf8(trim_ascii(&data))
+        let trimmed = trim_ascii(&data);
+        if trimmed.first() == Some(&b'{') {
+            let public = PublicIdentity::parse(trimmed)?;
+            if let Some(pinned) = &co.pubkey_fingerprint {
+                public.verify_fingerprint(pinned)?;
+                eprintln!(
+                    "Identity fingerprint matches pinned value: {}",
+                    public.fingerprint()
+                );
+            }
+            let mut ks = public.encryption_key_source()?;
+            encrypt(&mut dst, &mut src, &mut ks, Some(opts))?;
+            if co.pubkey_fingerprint.is_some() {
+                eprintln!(
+                    "Encrypted to pinned identity {} with encryption fingerprint {}",
+                    public.fingerprint(),
+                    public.encryption_fingerprint()
+                );
+            } else {
+                eprintln!(
+                    "Encrypted to identity {} with encryption fingerprint {}",
+                    public.fingerprint(),
+                    public.encryption_fingerprint()
+                );
+                eprintln!("Verify this identity fingerprint matches the intended recipient.");
+            }
+            return Ok(());
+        }
+        let s = std::str::from_utf8(trimmed)
             .map_err(|e| format!("failed to decode public key: {}", e))?;
         let decoded = B64
             .decode(s.trim())
@@ -1380,9 +1438,19 @@ fn do_decrypt<R: Read, W: Write>(
 
 /// Build the KeySource for decryption-side commands (decrypt / verify),
 /// shared so both paths accept exactly the same key options: --privkey
-/// (optionally passphrase-encrypted), --keyfile, or an interactive /
-/// env / fd passphrase.
+/// (identity bundle, optionally passphrase-encrypted; or a legacy X-Wing
+/// private key), --keyfile, --local-user for a keyring identity, or an
+/// interactive / env / fd passphrase.
 fn acquire_decrypt_key(co: &CliOpts) -> Result<KeySource, Box<dyn std::error::Error>> {
+    if co.local_user.is_some() {
+        return keyring_cli::selected_decryption_key(co)?
+            .ok_or_else(|| "--local-user did not select a private identity".into());
+    }
+    if co.privkey_file.is_none() && co.keyfile.is_none() {
+        if let Some(key_source) = keyring_cli::default_decryption_key(co)? {
+            return Ok(key_source);
+        }
+    }
     if let Some(path) = &co.privkey_file {
         #[cfg(unix)]
         warn_if_permissive_privkey(path);
@@ -1390,12 +1458,12 @@ fn acquire_decrypt_key(co: &CliOpts) -> Result<KeySource, Box<dyn std::error::Er
         // material is wiped on every success and early-error path.
         let data = signing_cli::read_capped_regular_file(path, XWING_PRIVATE_KEY_FILE_CAP)
             .map_err(|e| format!("failed to read private key: {e}"))?;
-        // Encrypted private key file starts with '{' (JSON header).
-        let is_encrypted = {
-            let trimmed = trim_ascii(&data);
-            !trimmed.is_empty() && trimmed[0] == b'{'
-        };
-        if is_encrypted {
+        let trimmed = trim_ascii(&data);
+        if looks_like_private_identity_json(trimmed) {
+            let identity = Identity::parse_private_document(trimmed)?;
+            return Ok(identity.encryption_key_source()?);
+        }
+        if trimmed.first() == Some(&b'{') {
             let mut pass = get_passphrase("Enter passphrase for private key: ", co.passphrase_fd)?;
             let mut ks = KeySource::from_passphrase(&pass);
             pass.zeroize();
@@ -1404,11 +1472,14 @@ fn acquire_decrypt_key(co: &CliOpts) -> Result<KeySource, Box<dyn std::error::Er
             decrypt(&mut *dec, Cursor::new(&*data), &mut ks)
                 .map_err(|e| format!("failed to decrypt private key: {}", e))?;
 
+            if looks_like_identity_json_or_private(&dec) {
+                let identity = Identity::parse_private_document(&dec)?;
+                return Ok(identity.encryption_key_source()?);
+            }
             let pk = keysource_from_priv_bytes(&dec)?;
             return Ok(pk);
         }
         let decoded = Zeroizing::new({
-            let trimmed = trim_ascii(&data);
             let s = std::str::from_utf8(trimmed)
                 .map_err(|e| format!("failed to decode private key: {}", e))?;
             B64.decode(s.trim())
@@ -1424,6 +1495,10 @@ fn acquire_decrypt_key(co: &CliOpts) -> Result<KeySource, Box<dyn std::error::Er
     let ks = KeySource::from_passphrase(&pass);
     pass.zeroize();
     Ok(ks)
+}
+
+fn looks_like_identity_json_or_private(data: &[u8]) -> bool {
+    looks_like_private_identity_json(data)
 }
 
 /// `verify`: authenticate a file (or stdin) without producing
